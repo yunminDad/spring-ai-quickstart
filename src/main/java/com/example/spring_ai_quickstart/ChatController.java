@@ -1,16 +1,23 @@
 package com.example.spring_ai_quickstart;
 
+import java.util.List;
+
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.Resource;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.example.spring_ai_quickstart.dto.BookRecommendation;
+import com.example.spring_ai_quickstart.dto.StudyGuideResponse;
+
 /**
  * Spring AI 공식 Getting Started 따라하기 컨트롤러.
  * - 1단계: /ai (기본 질문과 답변)
  * - 2단계: /ai/role (역할 부여 + 인라인 템플릿), /ai/template (외부 .st 프롬프트 템플릿 파일)
+ * - 3단계: /ai/structured (단일 Java record 매핑), /ai/books (List<record> 매핑)
  */
 @RestController
 public class ChatController {
@@ -72,5 +79,41 @@ public class ChatController {
 						.param("level", level))
 				.call()
 				.content();
+	}
+
+	/**
+	 * [3단계-1] 구조화된 출력 (Structured Output) - 단일 Java record(DTO)로 바로 매핑
+	 * .content() 대신 .entity(StudyGuideResponse.class)만 호출하면 JSON -> Java 객체 자동 변환!
+	 * 예: http://localhost:8080/ai/structured?topic=Spring Boot 트랜잭션
+	 */
+	@GetMapping("/ai/structured")
+	public StudyGuideResponse structuredGuide(
+			@RequestParam(value = "topic", defaultValue = "Spring Boot 트랜잭션(@Transactional)") String topic) {
+		return this.chatClient.prompt()
+				.system("당신은 자바 백엔드 멘토입니다. 모든 필드의 값은 반드시 한국어로 작성하세요.")
+				.user(u -> u
+						.text("{topic}에 대한 학습 가이드를 만들어 주세요. difficulty는 '입문', '중급', '고급' 중 하나로 답하고, keyPoints와 recommendedSteps는 각각 3개씩 작성하세요.")
+						.param("topic", topic))
+				.call()
+				.entity(StudyGuideResponse.class);
+	}
+
+	/**
+	 * [3단계-2] 구조화된 출력 (Structured Output) - List<record> 형태로 바로 매핑
+	 * 예: http://localhost:8080/ai/books?topic=Spring Boot&count=3
+	 */
+	@GetMapping("/ai/books")
+	public List<BookRecommendation> recommendBooks(
+			@RequestParam(value = "topic", defaultValue = "Spring Boot") String topic,
+			@RequestParam(value = "count", defaultValue = "3") int count) {
+		return this.chatClient.prompt()
+				.system("당신은 IT 기술서적 전문 큐레이터입니다. 추천 이유(reason)는 한국어 한 문장으로 작성하세요.")
+				.user(u -> u
+						.text("{topic} 공부에 도움이 되는 책 {count}권을 추천해 주세요.")
+						.param("topic", topic)
+						.param("count", count))
+				.call()
+				.entity(new ParameterizedTypeReference<List<BookRecommendation>>() {
+				});
 	}
 }
