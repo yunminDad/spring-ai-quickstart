@@ -4,9 +4,12 @@ import java.util.List;
 import java.util.Map;
 
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
-import org.springframework.ai.chat.memory.ChatMemory;
-import org.springframework.ai.chat.memory.MessageWindowChatMemory;
+import org.springframework.ai.chat.client.advisor.api.Advisor;
+import org.springframework.ai.session.CreateSessionRequest;
+import org.springframework.ai.session.DefaultSessionService;
+import org.springframework.ai.session.InMemorySessionRepository;
+import org.springframework.ai.session.SessionService;
+import org.springframework.ai.session.advisor.SessionAdvisors;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.Resource;
@@ -24,15 +27,15 @@ import com.example.spring_ai_quickstart.tool.AssistantTools;
  * - 2단계: /ai/role (역할 부여 + 인라인 템플릿), /ai/template (외부 .st 프롬프트 템플릿 파일)
  * - 3단계: /ai/structured (단일 Java record 매핑), /ai/books (List<record> 매핑)
  * - 4단계: /ai/tools (Tool Calling - AI가 Java @Tool 메서드를 직접 호출)
- * - 5단계: /ai/memory (Chat Memory - 세션별 이전 대화 기억), /ai/memory/history, /ai/memory/clear
+ * - 5단계: /ai/memory (Spring AI 2.1 Session API - 세션별 이전 대화 기억), /ai/memory/history, /ai/memory/clear
  */
 @RestController
 public class ChatController {
 
 	private final ChatClient chatClient;
 	private final AssistantTools assistantTools;
-	private final ChatMemory chatMemory;
-	private final MessageChatMemoryAdvisor memoryAdvisor;
+	private final SessionService sessionService;
+	private final List<Advisor> sessionAdvisors;
 
 	@Value("classpath:/prompts/java-mentor.st")
 	private Resource javaMentorPrompt;
@@ -40,11 +43,11 @@ public class ChatController {
 	public ChatController(ChatClient.Builder chatClientBuilder, AssistantTools assistantTools) {
 		this.chatClient = chatClientBuilder.build();
 		this.assistantTools = assistantTools;
-		// 최근 20개 메시지(약 10턴)를 세션(CONVERSATION_ID)별로 메모리에 유지
-		this.chatMemory = MessageWindowChatMemory.builder()
-				.maxMessages(20)
+		// Spring AI 2.1 최신 Session API (기존 ChatMemory 대체, 경고 없음)
+		this.sessionService = DefaultSessionService.builder()
+				.sessionRepository(InMemorySessionRepository.builder().build())
 				.build();
-		this.memoryAdvisor = MessageChatMemoryAdvisor.builder(this.chatMemory).build();
+		this.sessionAdvisors = SessionAdvisors.builder(this.sessionService).build();
 	}
 
 	/**
@@ -150,7 +153,7 @@ public class ChatController {
 	}
 
 	/**
-	 * [5단계-1] 대화 기억 (Chat Memory) - sessionId별로 이전 대화 맥락을 기억하는 챗봇
+	 * [5단계-1] 대화 기억 (Spring AI 2.1 Session API) - sessionId별로 이전 대화 맥락을 기억하는 챗봇
 	 * 예1: http://localhost:8080/ai/memory?sessionId=user1&message=안녕, 나는 자바 10년차 개발자 민수야.
 	 * 예2: http://localhost:8080/ai/memory?sessionId=user1&message=내 이름이랑 경력이 뭐라고 했지?
 	 * 예3: http://localhost:8080/ai/memory?sessionId=user2&message=내 이름이 뭐야? (다른 세션이므로 모름!)
@@ -159,23 +162,27 @@ public class ChatController {
 	public String chatWithMemory(
 			@RequestParam(value = "sessionId", defaultValue = "user1") String sessionId,
 			@RequestParam(value = "message", defaultValue = "안녕! 내 이름은 민수야.") String message) {
+		this.sessionService.findOrCreate(CreateSessionRequest.builder().id(sessionId).build());
 		return this.chatClient.prompt()
 				.system("당신은 사용자의 이전 대화 내용을 잘 기억하고 자연스럽게 이어서 답하는 친절한 한국어 비서입니다.")
 				.user(message)
-				.advisors(this.memoryAdvisor)
-				.advisors(spec -> spec.param(ChatMemory.CONVERSATION_ID, sessionId))
+				.advisors(this.sessionAdvisors)
+				.advisors(SessionAdvisors.session(sessionId))
 				.call()
 				.content();
 	}
 
 	/**
-	 * [5단계-2] 현재 메모리에 저장된 대화 이력 확인
+	 * [5단계-2] 현재 세션에 저장된 대화 이력 확인
 	 * 예: http://localhost:8080/ai/memory/history?sessionId=user1
 	 */
 	@GetMapping("/ai/memory/history")
 	public List<Map<String, String>> memoryHistory(
 			@RequestParam(value = "sessionId", defaultValue = "user1") String sessionId) {
-		return this.chatMemory.get(sessionId).stream()
+		if (this.sessionService.findById(sessionId) == null) {
+			return List.of();
+		}
+		return this.sessionService.getMessages(sessionId).stream()
 				.map(msg -> Map.of(
 						"role", msg.getMessageType().getValue(),
 						"text", msg.getText() != null ? msg.getText() : ""))
@@ -189,7 +196,7 @@ public class ChatController {
 	@GetMapping("/ai/memory/clear")
 	public String clearMemory(
 			@RequestParam(value = "sessionId", defaultValue = "user1") String sessionId) {
-		this.chatMemory.clear(sessionId);
+		this.sessionService.delete(sessionId);
 		return "세션 '" + sessionId + "'의 대화 기억을 초기화했습니다.";
 	}
 }
