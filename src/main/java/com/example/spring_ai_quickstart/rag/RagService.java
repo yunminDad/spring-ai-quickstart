@@ -18,6 +18,7 @@ import org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvi
 import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.reader.pdf.PagePdfDocumentReader;
+import org.springframework.ai.reader.tika.TikaDocumentReader;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.SimpleVectorStore;
@@ -30,7 +31,7 @@ import org.springframework.stereotype.Service;
  * 질문 시 관련 문서 청크를 찾아 Gemini가 근거 기반으로 답변하도록 처리하는 서비스.
  *
  * - 기본 문서: src/main/resources/docs/company-policy.md
- * - 사용자 추가 문서 폴더: 프로젝트 루트의 rag-docs/ (.txt, .md, .pdf 파일 지원)
+ * - 사용자 추가 문서 폴더: 프로젝트 루트의 rag-docs/ (.txt, .md, .pdf, MS Office .docx/.xlsx/.pptx 등 지원)
  */
 @Service
 public class RagService {
@@ -168,16 +169,24 @@ public class RagService {
 			List<Path> files = paths.filter(Files::isRegularFile).toList();
 			for (Path file : files) {
 				String fileName = file.getFileName().toString();
+				// Word/Excel/PowerPoint를 열어둔 상태에서 생기는 임시 잠금 파일(~$...)은 건너뜀
+				if (fileName.startsWith("~$")) {
+					continue;
+				}
 				String lower = fileName.toLowerCase();
 				try {
 					if (lower.endsWith(".md")) {
 						String text = Files.readString(file, StandardCharsets.UTF_8);
-						docs.addAll(splitMarkdownByHeading(text, fileName));
+						List<Document> mdDocs = splitMarkdownByHeading(text, fileName);
+						docs.addAll(mdDocs);
+						log.info("[RAG] 로컬 문서 로드 완료: {} ({}개 청크)", fileName, mdDocs.size());
 					}
 					else if (lower.endsWith(".txt")) {
 						String text = Files.readString(file, StandardCharsets.UTF_8);
 						Document raw = new Document(text, Map.of("source", fileName, "section", fileName));
-						docs.addAll(splitter.apply(List.of(raw)));
+						List<Document> txtDocs = splitter.apply(List.of(raw));
+						docs.addAll(txtDocs);
+						log.info("[RAG] 로컬 문서 로드 완료: {} ({}개 청크)", fileName, txtDocs.size());
 					}
 					else if (lower.endsWith(".pdf")) {
 						PagePdfDocumentReader pdfReader = new PagePdfDocumentReader(new FileSystemResource(file));
@@ -186,6 +195,18 @@ public class RagService {
 							d.getMetadata().put("source", fileName);
 						}
 						docs.addAll(pdfDocs);
+						log.info("[RAG] 로컬 문서 로드 완료: {} ({}개 청크)", fileName, pdfDocs.size());
+					}
+					else if (isMsOfficeFile(lower)) {
+						// Apache Tika 기반 리더로 Word/Excel/PowerPoint 텍스트 자동 추출
+						TikaDocumentReader tikaReader = new TikaDocumentReader(new FileSystemResource(file));
+						List<Document> officeDocs = splitter.apply(tikaReader.get());
+						for (Document d : officeDocs) {
+							d.getMetadata().put("source", fileName);
+							d.getMetadata().putIfAbsent("section", fileName);
+						}
+						docs.addAll(officeDocs);
+						log.info("[RAG] MS Office 문서 로드 완료: {} ({}개 청크)", fileName, officeDocs.size());
 					}
 				}
 				catch (Exception e) {
@@ -197,6 +218,15 @@ public class RagService {
 			log.warn("[RAG] rag-docs 폴더 조회 실패: {}", e.getMessage());
 		}
 		return docs;
+	}
+
+	private boolean isMsOfficeFile(String lowerFileName) {
+		return lowerFileName.endsWith(".docx")
+				|| lowerFileName.endsWith(".doc")
+				|| lowerFileName.endsWith(".xlsx")
+				|| lowerFileName.endsWith(".xls")
+				|| lowerFileName.endsWith(".pptx")
+				|| lowerFileName.endsWith(".ppt");
 	}
 
 	private List<Document> splitMarkdownByHeading(String markdown, String source) {
