@@ -1,5 +1,6 @@
 package com.example.spring_ai_quickstart.rag;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -9,6 +10,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import org.slf4j.Logger;
@@ -38,6 +41,13 @@ public class RagService {
 
 	private static final Logger log = LoggerFactory.getLogger(RagService.class);
 	private static final Path LOCAL_DOCS_DIR = Paths.get("rag-docs");
+	private static final File VECTOR_STORE_CACHE = Paths.get("rag-store.json").toFile();
+
+	private static final int EMBEDDING_BATCH_SIZE = 10;
+	private static final long BATCH_PAUSE_MS = 1_000L;
+	private static final int MAX_RATE_LIMIT_RETRIES = 6;
+	private static final Pattern RETRY_IN_SECONDS = Pattern.compile("retry in\\s+([0-9]+(?:\\.[0-9]+)?)s",
+			Pattern.CASE_INSENSITIVE);
 
 	private final ChatClient chatClient;
 	private final EmbeddingModel embeddingModel;
@@ -109,13 +119,14 @@ public class RagService {
 		Document doc = new Document(
 				"## " + title + "\n" + content,
 				Map.of("source", "user-input", "section", title));
-		this.vectorStore.add(List.of(doc));
+		addBatchWithRateLimitRetry(List.of(doc), 1, 1);
+		saveCacheQuietly();
 		log.info("[RAG] 사용자 문서 추가 완료: title={}", title);
 		return "문서 '" + title + "'을(를) 벡터 저장소에 추가했습니다. 이제 /ai/rag로 바로 질문해 보세요!";
 	}
 
 	/**
-	 * [6단계-4] 기본 문서 + rag-docs 폴더의 .txt/.md/.pdf 파일 전체 다시 적재
+	 * [6단계-4] 기본 문서 + rag-docs 폴더의 .txt/.md/.pdf/Office 파일 전체를 배치 분할해 다시 적재
 	 */
 	public synchronized int reloadAllDocuments() {
 		this.vectorStore = SimpleVectorStore.builder(this.embeddingModel).build();
@@ -124,11 +135,12 @@ public class RagService {
 		// 1) 기본 사내 규정 샘플 문서 로드 (## 제목 단위로 깔끔하게 분할)
 		allChunks.addAll(loadMarkdownSectionsFromClasspath("docs/company-policy.md"));
 
-		// 2) 프로젝트 루트 rag-docs/ 폴더에 사용자가 넣은 .txt, .md, .pdf 파일 로드
+		// 2) 프로젝트 루트 rag-docs/ 폴더에 사용자가 넣은 .txt, .md, .pdf, MS Office 파일 로드
 		allChunks.addAll(loadLocalFolderDocuments());
 
 		if (!allChunks.isEmpty()) {
-			this.vectorStore.add(allChunks);
+			addAllInBatches(allChunks);
+			saveCacheQuietly();
 		}
 		this.initialized = true;
 		log.info("[RAG] 총 {}개 문서 청크를 벡터화하여 SimpleVectorStore에 적재했습니다.", allChunks.size());
@@ -139,9 +151,104 @@ public class RagService {
 		if (!this.initialized) {
 			synchronized (this) {
 				if (!this.initialized) {
+					if (VECTOR_STORE_CACHE.isFile() && VECTOR_STORE_CACHE.length() > 0) {
+						try {
+							this.vectorStore.load(VECTOR_STORE_CACHE);
+							this.initialized = true;
+							log.info("[RAG] 캐시 파일({})에서 기존 벡터 데이터를 즉시 불러왔습니다. (임베딩 API 재호출 없음)",
+									VECTOR_STORE_CACHE.getName());
+							return;
+						}
+						catch (Exception e) {
+							log.warn("[RAG] 캐시 파일 로드 실패 -> 문서를 새로 임베딩합니다: {}", e.getMessage());
+						}
+					}
 					reloadAllDocuments();
 				}
 			}
+		}
+	}
+
+	private void addAllInBatches(List<Document> allChunks) {
+		int total = allChunks.size();
+		for (int start = 0; start < total; start += EMBEDDING_BATCH_SIZE) {
+			int end = Math.min(start + EMBEDDING_BATCH_SIZE, total);
+			List<Document> batch = allChunks.subList(start, end);
+			addBatchWithRateLimitRetry(batch, end, total);
+
+			// 다음 배치가 남았으면 분당 토큰 한도(TPM) 여유를 위해 잠시 대기
+			if (end < total) {
+				sleepMillis(BATCH_PAUSE_MS);
+			}
+		}
+	}
+
+	private void addBatchWithRateLimitRetry(List<Document> batch, int processedCount, int totalCount) {
+		for (int attempt = 1; attempt <= MAX_RATE_LIMIT_RETRIES; attempt++) {
+			try {
+				this.vectorStore.add(batch);
+				log.info("[RAG] 임베딩 진행 중: {}/{} 청크 완료", processedCount, totalCount);
+				return;
+			}
+			catch (RuntimeException e) {
+				if (!isRateLimitError(e) || attempt == MAX_RATE_LIMIT_RETRIES) {
+					throw e;
+				}
+				long waitSeconds = extractRetrySeconds(e, attempt);
+				log.warn("[RAG] 임베딩 분당 토큰 한도(429) 도달 -> {}초 대기 후 재시도 ({}/{})",
+						waitSeconds, attempt, MAX_RATE_LIMIT_RETRIES);
+				sleepMillis(waitSeconds * 1_000L);
+			}
+		}
+	}
+
+	private boolean isRateLimitError(Throwable ex) {
+		Throwable cur = ex;
+		while (cur != null) {
+			String msg = cur.getMessage();
+			if (msg != null && (msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED")
+					|| msg.contains("Quota exceeded"))) {
+				return true;
+			}
+			cur = cur.getCause();
+		}
+		return false;
+	}
+
+	private long extractRetrySeconds(Throwable ex, int attempt) {
+		Throwable cur = ex;
+		while (cur != null) {
+			String msg = cur.getMessage();
+			if (msg != null) {
+				Matcher matcher = RETRY_IN_SECONDS.matcher(msg);
+				if (matcher.find()) {
+					double seconds = Double.parseDouble(matcher.group(1));
+					// 서버 안내 시간에 2초 여유를 더해 재시도
+					return Math.max(5L, (long) Math.ceil(seconds) + 2L);
+				}
+			}
+			cur = cur.getCause();
+		}
+		return Math.min(60L, 10L * attempt);
+	}
+
+	private void sleepMillis(long millis) {
+		try {
+			Thread.sleep(millis);
+		}
+		catch (InterruptedException ie) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException("임베딩 대기 중 인터럽트가 발생했습니다.", ie);
+		}
+	}
+
+	private void saveCacheQuietly() {
+		try {
+			this.vectorStore.save(VECTOR_STORE_CACHE);
+			log.info("[RAG] 벡터 저장소 캐시 저장 완료: {}", VECTOR_STORE_CACHE.getAbsolutePath());
+		}
+		catch (Exception e) {
+			log.warn("[RAG] 벡터 저장소 캐시 저장 실패 (동작에는 영향 없음): {}", e.getMessage());
 		}
 	}
 

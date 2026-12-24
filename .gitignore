@@ -35,3 +35,6 @@ out/
 
 ### VS Code ###
 .vscode/
+
+### RAG Local Vector Cache ###
+rag-store.json
