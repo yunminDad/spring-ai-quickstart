@@ -64,6 +64,8 @@ public class StreamChatController {
 			@RequestParam(value = "sessionId", defaultValue = "web-user") String sessionId,
 			@RequestParam("message") String message) {
 
+		log.info("[Chat 입력] mode={}, sessionId={}, message={}", mode, sessionId, message);
+
 		if (message == null || message.isBlank()) {
 			return Flux.just(Map.of("error", "질문 내용을 입력해 주세요."));
 		}

@@ -722,6 +722,8 @@
       const text = (overrideText !== null ? overrideText : messageInput.value).trim();
       if (!text) return;
 
+      console.log('[Chat 전송]', { mode: currentMode, sessionId, message: text });
+
       messageInput.value = '';
       autoResizeTextarea();
       addUserBubble(text);
