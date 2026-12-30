@@ -1,0 +1,224 @@
+package com.example.spring_ai_quickstart.db;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.ai.tool.annotation.Tool;
+import org.springframework.ai.tool.annotation.ToolParam;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.NestedExceptionUtils;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+
+import jakarta.annotation.PreDestroy;
+
+/**
+ * [8단계 실무 DB 연동] PostgreSQL Text-to-SQL 도구 + 5중 보안 가드레일 + SQL 감사 로그.
+ *
+ * - getDatabaseSchema(): PostgreSQL 메타데이터에서 업무 6개 테이블의 스키마와 관계 설명 조회
+ * - executeReadOnlySql(sql): SELECT 전용 검증 + ai_readonly 계정 격리 + 5초 타임아웃 + 최대 100행 제한
+ *   + ai_sql_audit_log 테이블 감사 로그 기록
+ */
+@Component
+public class DatabaseAnalyticsTools {
+
+	private static final Logger log = LoggerFactory.getLogger(DatabaseAnalyticsTools.class);
+
+	private static final int MAX_ROWS = 100;
+	private static final int QUERY_TIMEOUT_SECONDS = 5;
+
+	private static final Pattern FORBIDDEN_SQL_KEYWORDS = Pattern.compile(
+			"\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|EXECUTE|CALL|DO|MERGE|LOCK|VACUUM|SET|RESET|PG_SLEEP|PG_READ_FILE|PG_TERMINATE_BACKEND)\\b",
+			Pattern.CASE_INSENSITIVE);
+
+	private final JdbcTemplate auditJdbcTemplate;
+	private final HikariDataSource readOnlyDataSource;
+	private final JdbcTemplate readOnlyJdbcTemplate;
+
+	public DatabaseAnalyticsTools(
+			JdbcTemplate primaryJdbcTemplate,
+			@Value("${app.db.readonly.url}") String readOnlyUrl,
+			@Value("${app.db.readonly.username}") String readOnlyUser,
+			@Value("${app.db.readonly.password}") String readOnlyPassword) {
+		this.auditJdbcTemplate = primaryJdbcTemplate;
+
+		HikariConfig config = new HikariConfig();
+		config.setPoolName("ai-readonly-pool");
+		config.setJdbcUrl(readOnlyUrl);
+		config.setUsername(readOnlyUser);
+		config.setPassword(readOnlyPassword);
+		config.setReadOnly(true);
+		config.setMaximumPoolSize(5);
+		config.setConnectionTimeout(5_000L);
+		this.readOnlyDataSource = new HikariDataSource(config);
+
+		this.readOnlyJdbcTemplate = new JdbcTemplate(this.readOnlyDataSource);
+		this.readOnlyJdbcTemplate.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
+		this.readOnlyJdbcTemplate.setMaxRows(MAX_ROWS);
+	}
+
+	@PreDestroy
+	public void shutdown() {
+		if (this.readOnlyDataSource != null && !this.readOnlyDataSource.isClosed()) {
+			this.readOnlyDataSource.close();
+		}
+	}
+
+	@Tool(description = "PostgreSQL 사내 ERP 데이터베이스의 테이블, 컬럼, 외래키(FK) 관계 및 상태 코드 정보를 조회합니다. SQL을 작성하기 전에 반드시 먼저 호출해 정확한 테이블명과 컬럼명을 확인하세요.")
+	public String getDatabaseSchema() {
+		log.info("[DB-Tool 호출됨] getDatabaseSchema()");
+
+		String sql = """
+				SELECT c.table_name,
+				       c.column_name,
+				       c.data_type,
+				       COALESCE(obj_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, 'pg_class'), '') AS table_comment
+				FROM information_schema.columns c
+				WHERE c.table_schema = 'public'
+				  AND c.table_name IN ('departments', 'employees', 'customers', 'products', 'orders', 'order_items')
+				ORDER BY c.table_name, c.ordinal_position
+				""";
+
+		List<Map<String, Object>> rows = this.readOnlyJdbcTemplate.queryForList(sql);
+		Map<String, StringBuilder> grouped = new LinkedHashMap<>();
+		for (Map<String, Object> row : rows) {
+			String table = String.valueOf(row.get("table_name"));
+			String col = String.valueOf(row.get("column_name"));
+			String type = String.valueOf(row.get("data_type"));
+			String comment = String.valueOf(row.get("table_comment"));
+			grouped.computeIfAbsent(table, k -> new StringBuilder()
+					.append("- ").append(k)
+					.append(comment.isBlank() ? "" : " (" + comment + ")")
+					.append(": "))
+					.append(col).append("(").append(type).append("), ");
+		}
+
+		StringBuilder sb = new StringBuilder();
+		sb.append("=== PostgreSQL ERP 스키마 (데이터 기간: 2026-01-01 ~ 2026-12-31) ===\n");
+		grouped.values().forEach(line -> sb.append(line).append("\n"));
+		sb.append("""
+				=== 주요 조인 관계 및 코드값 ===
+				- employees.dept_id -> departments.dept_id
+				- orders.customer_id -> customers.customer_id
+				- orders.emp_id -> employees.emp_id
+				- order_items.order_id -> orders.order_id
+				- order_items.product_id -> products.product_id
+				- orders.status 값: 'COMPLETED'(완료 매출), 'RETURNED'(반품), 'CANCELLED'(취소), 'PENDING'(대기)
+				- customers.grade 값: 'VIP', 'GOLD', 'SILVER', 'BRONZE'
+				- 매출 집계 시 보통 status = 'COMPLETED'를 기준으로 하며, 금액 단위는 원(KRW)입니다.
+				""");
+		return sb.toString();
+	}
+
+	@Tool(description = "PostgreSQL 사내 ERP DB에서 읽기 전용 SELECT SQL을 실행해 결과(최대 100행)를 반환합니다. INSERT/UPDATE/DELETE/DROP 등은 보안 가드레일로 차단됩니다. PostgreSQL 문법을 사용하세요.")
+	public String executeReadOnlySql(
+			@ToolParam(description = "실행할 PostgreSQL SELECT 쿼리 (세미콜론 없이 단일 SELECT 또는 WITH ... SELECT 문만 허용)") String sql) {
+		long startMs = System.currentTimeMillis();
+		String sanitized = sql == null ? "" : sql.trim();
+		// 끝에 세미콜론 1개만 붙은 경우는 허용하고 제거
+		if (sanitized.endsWith(";")) {
+			sanitized = sanitized.substring(0, sanitized.length() - 1).trim();
+		}
+
+		log.info("[DB-SQL 요청] {}", sanitized);
+
+		// 1단계 보안 가드레일: 앱 레벨 SELECT 화이트리스트 및 금지 키워드 검증
+		String violation = validateReadOnlySql(sanitized);
+		if (violation != null) {
+			log.warn("[DB-SQL 차단] 사유={} | SQL={}", violation, sanitized);
+			recordAuditLog(sanitized, "BLOCKED", 0, System.currentTimeMillis() - startMs, violation);
+			return "[보안 가드레일 차단] " + violation + " (읽기 전용 SELECT 조회만 허용됩니다.)";
+		}
+
+		// 2~4단계 보안 가드레일: ai_readonly 계정 + readOnly 커넥션 + 5초 타임아웃 + 최대 100행 제한
+		try {
+			List<Map<String, Object>> rows = this.readOnlyJdbcTemplate.queryForList(sanitized);
+			long elapsed = System.currentTimeMillis() - startMs;
+			log.info("[DB-SQL 성공] {}행 반환 ({}ms)", rows.size(), elapsed);
+			recordAuditLog(sanitized, "SUCCESS", rows.size(), elapsed, null);
+
+			if (rows.isEmpty()) {
+				return "조회 결과가 0건입니다. 조건이나 코드값(예: status='COMPLETED')을 확인해 보세요.";
+			}
+
+			StringBuilder result = new StringBuilder();
+			result.append("실행된 SQL: ").append(sanitized).append("\n");
+			result.append("조회 건수: ").append(rows.size()).append("건");
+			if (rows.size() >= MAX_ROWS) {
+				result.append(" (보안상 최대 ").append(MAX_ROWS).append("건까지만 반환됨)");
+			}
+			result.append("\n결과 데이터:\n");
+			for (int i = 0; i < rows.size(); i++) {
+				result.append(i + 1).append(". ").append(rows.get(i)).append("\n");
+			}
+			return result.toString();
+		}
+		catch (Exception ex) {
+			long elapsed = System.currentTimeMillis() - startMs;
+			Throwable root = NestedExceptionUtils.getMostSpecificCause(ex);
+			String rootMsg = root.getMessage() != null ? root.getMessage() : ex.getMessage();
+			log.warn("[DB-SQL 오류] ({}ms) {} | SQL={}", elapsed, rootMsg, sanitized);
+			recordAuditLog(sanitized, "ERROR", 0, elapsed, rootMsg);
+			return "SQL 실행 오류: " + rootMsg
+					+ "\ngetDatabaseSchema()로 테이블/컬럼명을 다시 확인하고 PostgreSQL 문법에 맞게 SQL을 수정해 재시도하세요.";
+		}
+	}
+
+	/**
+	 * 최근 AI가 실행(또는 차단)한 SQL 감사 로그 조회
+	 */
+	public List<Map<String, Object>> getRecentAuditLogs(int limit) {
+		int safeLimit = Math.max(1, Math.min(limit, 50));
+		return this.auditJdbcTemplate.queryForList("""
+				SELECT audit_id,
+				       to_char(executed_at AT TIME ZONE 'Asia/Seoul', 'YYYY-MM-DD HH24:MI:SS') AS executed_at,
+				       status,
+				       row_count,
+				       duration_ms,
+				       sql_text,
+				       error_message
+				FROM ai_sql_audit_log
+				ORDER BY audit_id DESC
+				LIMIT ?
+				""", safeLimit);
+	}
+
+	private String validateReadOnlySql(String sql) {
+		if (sql.isEmpty()) {
+			return "SQL이 비어 있습니다.";
+		}
+		if (sql.contains("--") || sql.contains("/*") || sql.contains("*/")) {
+			return "SQL 주석(-- 또는 /* */)은 보안상 허용되지 않습니다.";
+		}
+		if (sql.contains(";")) {
+			return "세미콜론(;)을 이용한 다중 SQL 문장은 허용되지 않습니다.";
+		}
+		String upper = sql.toUpperCase();
+		if (!upper.matches("(?s)^(SELECT|WITH)\\s+.*")) {
+			return "SELECT 또는 WITH 문으로 시작하는 조회 쿼리만 허용됩니다.";
+		}
+		if (FORBIDDEN_SQL_KEYWORDS.matcher(sql).find()) {
+			return "데이터 변경 또는 위험 SQL 키워드가 감지되었습니다.";
+		}
+		return null;
+	}
+
+	private void recordAuditLog(String sql, String status, int rowCount, long durationMs, String errorMessage) {
+		try {
+			this.auditJdbcTemplate.update("""
+					INSERT INTO ai_sql_audit_log (sql_text, status, row_count, duration_ms, error_message)
+					VALUES (?, ?, ?, ?, ?)
+					""", sql, status, rowCount, durationMs, errorMessage);
+		}
+		catch (Exception e) {
+			log.warn("[DB-Audit] 감사 로그 저장 실패: {}", e.getMessage());
+		}
+	}
+}

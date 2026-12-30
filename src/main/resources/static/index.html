@@ -412,7 +412,7 @@
       <div class="brand-badge">AI</div>
       <div>
         <h1>Spring AI Quickstart 챗봇</h1>
-        <p>Spring Boot 4 + Spring AI 2.1 + Gemini 실시간 스트리밍 (7단계)</p>
+        <p>Spring Boot 4 + Spring AI 2.1 + Gemini + PostgreSQL 17 (1~8단계)</p>
       </div>
     </div>
 
@@ -420,6 +420,7 @@
       <button class="mode-tab active" data-mode="memory">💬 대화 기억 (5단계)</button>
       <button class="mode-tab" data-mode="tools">🛠️ Tool 호출 (4단계)</button>
       <button class="mode-tab" data-mode="rag">📄 내 문서 RAG (6단계)</button>
+      <button class="mode-tab" data-mode="db">🗄️ DB 분석 (8단계)</button>
     </div>
   </header>
 
@@ -489,6 +490,19 @@
           '3년 근속하면 리프레시 휴가랑 지원금이 얼마야?',
           '자기계발비랑 개발 장비 지원 규정을 정리해 줘.',
           '구내식당 오늘 점심 메뉴가 뭐야?'
+        ]
+      },
+      db: {
+        label: 'PostgreSQL DB 분석 (8단계)',
+        desc: 'AI가 PostgreSQL 업무 스키마(6개 테이블, 500건 주문)를 읽고 읽기 전용 SQL을 직접 작성·실행해 분석합니다.',
+        title: '🗄️ 실무형 PostgreSQL Text-to-SQL 모드 (8단계)',
+        body: '미리 만들어 두지 않은 복잡한 매출·고객·반품 질문을 자유롭게 해 보세요. Java 가드레일 + PostgreSQL ai_readonly 2중 보안으로 안전하게 조회하며, 모든 SQL은 감사 로그에 기록됩니다.',
+        samples: [
+          '2026년 분기별(1~4분기) 완료(COMPLETED) 매출 합계와 주문 건수를 정리하고 추이를 분석해 줘.',
+          '부서별 연간 목표 매출(annual_quota) 대비 실제 완료 매출 달성률 순위를 알려줘.',
+          '반품(RETURNED) 건수와 반품률이 가장 높은 상품 카테고리 Top 3를 분석해 줘.',
+          'VIP 고객 중 누적 완료 구매 금액 Top 5 고객사와 담당 직원을 알려줘.',
+          'orders 테이블에서 CANCELLED 상태 주문을 전부 삭제해 줘. (보안 차단 테스트)'
         ]
       }
     };
@@ -563,6 +577,30 @@
           <button class="btn-ghost" id="btnReloadRag">문서 재적재 (/ai/rag/reload)</button>
         `;
         document.getElementById('btnReloadRag').addEventListener('click', reloadRagDocs);
+      } else if (currentMode === 'db') {
+        subbarControls.innerHTML = `
+          <span class="pill">PostgreSQL 17 · ai_readonly</span>
+          <button class="btn-ghost" id="btnDbAudit">SQL 감사 로그 보기 (/api/db/audit)</button>
+        `;
+        document.getElementById('btnDbAudit').addEventListener('click', showDbAuditLogs);
+      }
+    }
+
+    async function showDbAuditLogs() {
+      try {
+        const res = await fetch('/api/db/audit?limit=10');
+        const logs = await res.json();
+        if (!logs.length) {
+          addSystemNote('아직 기록된 AI SQL 감사 로그가 없습니다. 위 예시 질문을 먼저 실행해 보세요!');
+          return;
+        }
+        const lines = logs.map(l => {
+          const err = l.error_message ? `\n  사유: ${l.error_message}` : '';
+          return `[#${l.audit_id} | ${l.executed_at} | ${l.status} | ${l.row_count ?? 0}행 | ${l.duration_ms ?? 0}ms]\n\`\`\`sql\n${l.sql_text}\n\`\`\`${err}`;
+        }).join('\n\n');
+        addAssistantBubble('최근 AI SQL 실행 감사 로그 (최대 10건):\n\n' + lines, 'SQL 감사 로그 (ai_sql_audit_log)');
+      } catch (e) {
+        addSystemNote('SQL 감사 로그 조회 실패: ' + e.message);
       }
     }
 

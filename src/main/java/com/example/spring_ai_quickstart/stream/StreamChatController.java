@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.example.spring_ai_quickstart.db.DatabaseAnalyticsTools;
 import com.example.spring_ai_quickstart.rag.RagService;
 import com.example.spring_ai_quickstart.tool.AssistantTools;
 
@@ -34,6 +35,7 @@ public class StreamChatController {
 
 	private final ChatClient chatClient;
 	private final AssistantTools assistantTools;
+	private final DatabaseAnalyticsTools databaseAnalyticsTools;
 	private final RagService ragService;
 	private final SessionService sessionService;
 	private final List<Advisor> sessionAdvisors;
@@ -41,10 +43,12 @@ public class StreamChatController {
 	public StreamChatController(
 			ChatClient.Builder chatClientBuilder,
 			AssistantTools assistantTools,
+			DatabaseAnalyticsTools databaseAnalyticsTools,
 			RagService ragService,
 			SessionService sessionService) {
 		this.chatClient = chatClientBuilder.build();
 		this.assistantTools = assistantTools;
+		this.databaseAnalyticsTools = databaseAnalyticsTools;
 		this.ragService = ragService;
 		this.sessionService = sessionService;
 		this.sessionAdvisors = SessionAdvisors.builder(this.sessionService).build();
@@ -79,6 +83,19 @@ public class StreamChatController {
 					.content();
 
 			case "rag" -> this.ragService.streamAsk(message);
+
+			case "db" -> this.chatClient.prompt()
+					.system("""
+							당신은 PostgreSQL 실무 데이터 분석가 AI입니다.
+							1. 사용자의 업무 질문을 받으면 먼저 getDatabaseSchema 도구를 호출해 정확한 테이블·컬럼·관계 구조를 확인하세요.
+							2. executeReadOnlySql 도구로 PostgreSQL SELECT 쿼리를 실행해 정확한 수치 근거를 확보하세요. (오류가 나면 SQL을 고쳐 재시도하세요.)
+							3. 사용자가 삭제/수정/변경을 요청하더라도 executeReadOnlySql을 통해 보안 정책을 확인하고 읽기 전용 정책을 안내하세요.
+							4. 최종 답변은 한국어로 핵심 인사이트를 알기 쉽게 정리하고, 마지막에 실행한 SQL 쿼리 요약도 함께 보여주세요.
+							""")
+					.user(message)
+					.tools(this.databaseAnalyticsTools)
+					.stream()
+					.content();
 
 			default -> {
 				String effectiveSession = (sessionId == null || sessionId.isBlank()) ? "web-user" : sessionId.trim();
