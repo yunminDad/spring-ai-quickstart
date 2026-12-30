@@ -6,8 +6,6 @@ import java.util.Map;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.api.Advisor;
 import org.springframework.ai.session.CreateSessionRequest;
-import org.springframework.ai.session.DefaultSessionService;
-import org.springframework.ai.session.InMemorySessionRepository;
 import org.springframework.ai.session.SessionService;
 import org.springframework.ai.session.advisor.SessionAdvisors;
 import org.springframework.beans.factory.annotation.Value;
@@ -40,13 +38,12 @@ public class ChatController {
 	@Value("classpath:/prompts/java-mentor.st")
 	private Resource javaMentorPrompt;
 
-	public ChatController(ChatClient.Builder chatClientBuilder, AssistantTools assistantTools) {
+	public ChatController(ChatClient.Builder chatClientBuilder,
+			AssistantTools assistantTools,
+			SessionService sessionService) {
 		this.chatClient = chatClientBuilder.build();
 		this.assistantTools = assistantTools;
-		// Spring AI 2.1 최신 Session API (기존 ChatMemory 대체, 경고 없음)
-		this.sessionService = DefaultSessionService.builder()
-				.sessionRepository(InMemorySessionRepository.builder().build())
-				.build();
+		this.sessionService = sessionService;
 		this.sessionAdvisors = SessionAdvisors.builder(this.sessionService).build();
 	}
 

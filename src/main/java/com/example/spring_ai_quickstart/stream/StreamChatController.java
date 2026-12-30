@@ -1,0 +1,103 @@
+package com.example.spring_ai_quickstart.stream;
+
+import java.util.List;
+import java.util.Map;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.api.Advisor;
+import org.springframework.ai.session.CreateSessionRequest;
+import org.springframework.ai.session.SessionService;
+import org.springframework.ai.session.advisor.SessionAdvisors;
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import com.example.spring_ai_quickstart.rag.RagService;
+import com.example.spring_ai_quickstart.tool.AssistantTools;
+
+import reactor.core.publisher.Flux;
+
+/**
+ * [7단계] 실시간 스트리밍(SSE) 채팅 컨트롤러.
+ * static/index.html 웹 채팅 화면에서 3가지 모드(대화 기억 / Tool 호출 / 내 문서 RAG)를
+ * ChatClient.stream()으로 실시간 타이핑 응답받기 위한 엔드포인트입니다.
+ */
+@RestController
+@RequestMapping("/api/chat")
+public class StreamChatController {
+
+	private static final Logger log = LoggerFactory.getLogger(StreamChatController.class);
+
+	private final ChatClient chatClient;
+	private final AssistantTools assistantTools;
+	private final RagService ragService;
+	private final SessionService sessionService;
+	private final List<Advisor> sessionAdvisors;
+
+	public StreamChatController(
+			ChatClient.Builder chatClientBuilder,
+			AssistantTools assistantTools,
+			RagService ragService,
+			SessionService sessionService) {
+		this.chatClient = chatClientBuilder.build();
+		this.assistantTools = assistantTools;
+		this.ragService = ragService;
+		this.sessionService = sessionService;
+		this.sessionAdvisors = SessionAdvisors.builder(this.sessionService).build();
+	}
+
+	/**
+	 * SSE(Server-Sent Events) 실시간 스트리밍 엔드포인트.
+	 * 각 토큰 조각을 {"text": "..."} JSON으로 감싸 전송해 줄바꿈·공백이 깨지지 않게 보존합니다.
+	 *
+	 * @param mode      memory(5단계 대화 기억) | tools(4단계 @Tool 호출) | rag(6단계 내 문서 RAG)
+	 * @param sessionId memory 모드에서 사용할 세션 ID
+	 * @param message   사용자 질문
+	 */
+	@GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+	public Flux<Map<String, String>> stream(
+			@RequestParam(value = "mode", defaultValue = "memory") String mode,
+			@RequestParam(value = "sessionId", defaultValue = "web-user") String sessionId,
+			@RequestParam("message") String message) {
+
+		if (message == null || message.isBlank()) {
+			return Flux.just(Map.of("error", "질문 내용을 입력해 주세요."));
+		}
+
+		Flux<String> tokenStream = switch (mode) {
+			case "tools" -> this.chatClient.prompt()
+					.system("당신은 친절한 사내 교육 도우미입니다. 현재 시각, 교육 과정 정보, 할인 금액 계산이 필요하면 추측하지 말고 반드시 제공된 도구(Tool)를 호출해 정확한 값으로 한국어로 답변하세요.")
+					.user(message)
+					.tools(this.assistantTools)
+					.stream()
+					.content();
+
+			case "rag" -> this.ragService.streamAsk(message);
+
+			default -> {
+				String effectiveSession = (sessionId == null || sessionId.isBlank()) ? "web-user" : sessionId.trim();
+				this.sessionService.findOrCreate(CreateSessionRequest.builder().id(effectiveSession).build());
+				yield this.chatClient.prompt()
+						.system("당신은 사용자의 이전 대화 내용을 잘 기억하고 친절하고 명확하게 답하는 한국어 AI 어시스턴트입니다.")
+						.user(message)
+						.advisors(this.sessionAdvisors)
+						.advisors(SessionAdvisors.session(effectiveSession))
+						.stream()
+						.content();
+			}
+		};
+
+		return tokenStream
+				.filter(chunk -> chunk != null && !chunk.isEmpty())
+				.map(chunk -> Map.of("text", chunk))
+				.onErrorResume(ex -> {
+					log.error("[Stream] 스트리밍 응답 중 오류 발생 (mode={}): {}", mode, ex.getMessage(), ex);
+					String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+					return Flux.just(Map.of("error", "응답 생성 중 오류가 발생했습니다: " + msg));
+				});
+	}
+}

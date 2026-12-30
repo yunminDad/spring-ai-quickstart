@@ -29,6 +29,8 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.stereotype.Service;
 
+import reactor.core.publisher.Flux;
+
 /**
  * [6단계 RAG] 문서를 임베딩해 SimpleVectorStore에 저장하고,
  * 질문 시 관련 문서 청크를 찾아 Gemini가 근거 기반으로 답변하도록 처리하는 서비스.
@@ -64,6 +66,21 @@ public class RagService {
 	 * [6단계-1] RAG 질의응답: 질문과 유사한 문서 조각을 검색한 뒤, 그 내용에 근거해 답변 생성
 	 */
 	public String ask(String question) {
+		return buildRagPrompt(question)
+				.call()
+				.content();
+	}
+
+	/**
+	 * [7단계] RAG 실시간 스트리밍 응답: 검색된 문서 근거로 답변을 토큰 단위로 스트리밍
+	 */
+	public Flux<String> streamAsk(String question) {
+		return buildRagPrompt(question)
+				.stream()
+				.content();
+	}
+
+	private ChatClient.ChatClientRequestSpec buildRagPrompt(String question) {
 		ensureInitialized();
 
 		QuestionAnswerAdvisor qaAdvisor = QuestionAnswerAdvisor.builder(this.vectorStore)
@@ -81,9 +98,7 @@ public class RagService {
 						"제공된 문서에서 해당 내용을 찾을 수 없습니다."라고 답하세요.
 						""")
 				.user(question)
-				.advisors(qaAdvisor)
-				.call()
-				.content();
+				.advisors(qaAdvisor);
 	}
 
 	/**
