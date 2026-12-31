@@ -2,6 +2,7 @@ package com.example.spring_ai_quickstart.stream;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,6 +18,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.example.spring_ai_quickstart.db.DatabaseAnalyticsTools;
+import com.example.spring_ai_quickstart.db.QueryResultData;
 import com.example.spring_ai_quickstart.rag.RagService;
 import com.example.spring_ai_quickstart.tool.AssistantTools;
 
@@ -63,7 +65,7 @@ public class StreamChatController {
 	 * @param message   사용자 질문
 	 */
 	@GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-	public Flux<Map<String, String>> stream(
+	public Flux<Map<String, Object>> stream(
 			@RequestParam(value = "mode", defaultValue = "memory") String mode,
 			@RequestParam(value = "sessionId", defaultValue = "web-user") String sessionId,
 			@RequestParam("message") String message) {
@@ -73,6 +75,8 @@ public class StreamChatController {
 		if (message == null || message.isBlank()) {
 			return Flux.just(Map.of("error", "질문 내용을 입력해 주세요."));
 		}
+
+		List<QueryResultData> capturedQueryResults = new CopyOnWriteArrayList<>();
 
 		Flux<String> tokenStream = switch (mode) {
 			case "tools" -> this.chatClient.prompt()
@@ -90,10 +94,11 @@ public class StreamChatController {
 							1. 사용자의 업무 질문을 받으면 먼저 getDatabaseSchema 도구를 호출해 정확한 테이블·컬럼·관계 구조를 확인하세요.
 							2. executeReadOnlySql 도구로 PostgreSQL SELECT 쿼리를 실행해 정확한 수치 근거를 확보하세요. (오류가 나면 SQL을 고쳐 재시도하세요.)
 							3. 사용자가 삭제/수정/변경을 요청하더라도 executeReadOnlySql을 통해 보안 정책을 확인하고 읽기 전용 정책을 안내하세요.
-							4. 최종 답변은 한국어로 핵심 인사이트를 알기 쉽게 정리하고, 마지막에 실행한 SQL 쿼리 요약도 함께 보여주세요.
+							4. 최종 답변은 한국어로 핵심 인사이트를 알기 쉽게 정리하세요. (조회된 원본 데이터는 화면에 자동으로 표와 그래프로 시각화되므로, 숫자를 핵심 요약 위주로 깔끔하게 설명하면 됩니다.)
 							""")
 					.user(message)
 					.tools(this.databaseAnalyticsTools)
+					.toolContext(Map.of(DatabaseAnalyticsTools.QUERY_RESULTS_CONTEXT_KEY, capturedQueryResults))
 					.stream()
 					.content();
 
@@ -110,9 +115,15 @@ public class StreamChatController {
 			}
 		};
 
-		return tokenStream
+		Flux<Map<String, Object>> textEvents = tokenStream
 				.filter(chunk -> chunk != null && !chunk.isEmpty())
-				.map(chunk -> Map.of("text", chunk))
+				.map(chunk -> Map.<String, Object>of("text", chunk));
+
+		Flux<Map<String, Object>> chartEvents = Flux.defer(() -> Flux.fromIterable(capturedQueryResults)
+				.map(data -> Map.<String, Object>of("table", data)));
+
+		return textEvents
+				.concatWith(chartEvents)
 				.onErrorResume(ex -> {
 					log.error("[Stream] 스트리밍 응답 중 오류 발생 (mode={}): {}", mode, ex.getMessage(), ex);
 					String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();

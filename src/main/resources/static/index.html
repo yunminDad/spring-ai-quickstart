@@ -318,6 +318,148 @@
       font-size: 13px;
     }
 
+    .md-table-wrap {
+      overflow-x: auto;
+      margin: 8px 0;
+    }
+
+    .md-table, .data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      background: var(--surface);
+    }
+
+    .md-table th, .md-table td,
+    .data-table th, .data-table td {
+      border: 1px solid var(--border);
+      padding: 7px 10px;
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    .md-table th, .data-table th {
+      background: #f1f5f9;
+      font-weight: 700;
+      color: #334155;
+    }
+
+    .data-table tbody tr:nth-child(even) {
+      background: #f8fafc;
+    }
+
+    .data-table td.num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      font-family: Consolas, "Malgun Gothic", monospace;
+    }
+
+    /* [8단계 확장] DB 조회 결과 표 / 막대 / 꺾은선 시각화 카드 */
+    .viz-card {
+      width: 100%;
+      margin-top: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+      overflow: hidden;
+    }
+
+    .viz-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: #f8fafc;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .viz-left, .viz-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .viz-tabs {
+      display: flex;
+      gap: 4px;
+      background: #e2e8f0;
+      padding: 3px;
+      border-radius: 9px;
+    }
+
+    .viz-tab {
+      border: none;
+      background: transparent;
+      color: #475569;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .viz-tab.active {
+      background: var(--surface);
+      color: var(--primary);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+    }
+
+    .viz-tab:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .viz-select {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+
+    .viz-body {
+      padding: 14px;
+      overflow-x: auto;
+      max-height: 420px;
+      overflow-y: auto;
+    }
+
+    .viz-sql {
+      display: none;
+      padding: 10px 14px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 12.5px;
+      border-top: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .viz-sql.open {
+      display: block;
+    }
+
+    .viz-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .viz-bar {
+      transition: opacity 0.15s ease;
+      cursor: pointer;
+    }
+
+    .viz-bar:hover {
+      opacity: 0.82;
+    }
+
     .cursor {
       display: inline-block;
       width: 7px;
@@ -709,14 +851,30 @@
         .replace(/'/g, '&#39;');
     }
 
-    // 안전한 경량 마크다운 렌더링 (XSS 방지를 위해 먼저 HTML 이스케이프 처리)
+    // 안전한 경량 마크다운 렌더링 (XSS 방지를 위해 먼저 HTML 이스케이프 처리 + 마크다운 표 지원)
     function renderSimpleMarkdown(text) {
       const escaped = escapeHtml(text);
-      const codeBlocks = [];
+      const blocks = [];
+
+      // 1) 코드 블록 보호
       let html = escaped.replace(/```(?:\w+)?\n([\s\S]*?)```/g, (_, code) => {
-        const idx = codeBlocks.length;
-        codeBlocks.push(`<pre><code>${code}</code></pre>`);
-        return `@@CODEBLOCK_${idx}@@`;
+        const idx = blocks.length;
+        blocks.push(`<pre><code>${code}</code></pre>`);
+        return `@@BLOCK_${idx}@@`;
+      });
+
+      // 2) 마크다운 표(| a | b |) 변환
+      html = html.replace(/(?:^|\n)(\|.+\|\n\|[\s:\-|]+\|\n(?:\|.+\|(?:\n|$))+)/g, (match, tblText) => {
+        const lines = tblText.trim().split('\n').map(l => l.trim()).filter(Boolean);
+        if (lines.length < 2) return match;
+        const parseRow = (line) => line.replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+        const headers = parseRow(lines[0]);
+        const bodyRows = lines.slice(2).map(parseRow);
+        const thead = '<thead><tr>' + headers.map(h => `<th>${h}</th>`).join('') + '</tr></thead>';
+        const tbody = '<tbody>' + bodyRows.map(r => '<tr>' + r.map(c => `<td>${c}</td>`).join('') + '</tr>').join('') + '</tbody>';
+        const idx = blocks.length;
+        blocks.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+        return `\n@@BLOCK_${idx}@@\n`;
       });
 
       html = html
@@ -724,10 +882,265 @@
         .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
         .replace(/\n/g, '<br>');
 
-      codeBlocks.forEach((block, idx) => {
-        html = html.replace(`@@CODEBLOCK_${idx}@@`, block);
+      blocks.forEach((block, idx) => {
+        html = html.replace(`@@BLOCK_${idx}@@`, block);
       });
       return html;
+    }
+
+    // [8단계 확장] 숫자 포맷팅 (표: 천단위 콤마 / 차트 축: 억·만 축약)
+    function formatCellNumber(val) {
+      if (typeof val !== 'number' || !Number.isFinite(val)) return String(val ?? '');
+      if (Number.isInteger(val)) return val.toLocaleString('ko-KR');
+      return val.toLocaleString('ko-KR', { maximumFractionDigits: 2 });
+    }
+
+    function formatShortNumber(val) {
+      if (typeof val !== 'number' || !Number.isFinite(val)) return '';
+      const abs = Math.abs(val);
+      if (abs >= 100_000_000) return (val / 100_000_000).toFixed(1).replace(/\.0$/, '') + '억';
+      if (abs >= 10_000) return (val / 10_000).toFixed(1).replace(/\.0$/, '') + '만';
+      if (Number.isInteger(val)) return val.toLocaleString('ko-KR');
+      return val.toFixed(1).replace(/\.0$/, '');
+    }
+
+    function truncateLabel(str, maxLen = 12) {
+      const s = String(str ?? '');
+      return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s;
+    }
+
+    function buildTableHtml(data) {
+      const numericSet = new Set(data.numericColumns || []);
+      const thead = '<thead><tr>' + data.columns.map(c => `<th>${escapeHtml(c)}</th>`).join('') + '</tr></thead>';
+      const tbody = '<tbody>' + data.rows.map(row => {
+        return '<tr>' + data.columns.map(c => {
+          const val = row[c];
+          const isNum = typeof val === 'number' && numericSet.has(c);
+          return `<td class="${isNum ? 'num' : ''}">${escapeHtml(isNum ? formatCellNumber(val) : (val ?? ''))}</td>`;
+        }).join('') + '</tr>';
+      }).join('') + '</tbody>';
+      return `<table class="data-table">${thead}${tbody}</table>`;
+    }
+
+    function buildSvgChart(data, chartType, xCol, yCol) {
+      const rows = data.rows.slice(0, 25);
+      const values = rows.map(r => Number(r[yCol]) || 0);
+      const labels = rows.map(r => String(r[xCol] ?? ''));
+      const maxVal = Math.max(...values, 0);
+      const minVal = Math.min(...values, 0);
+      const range = (maxVal - minVal) || 1;
+      const topVal = maxVal + range * 0.12;
+      const bottomVal = minVal < 0 ? minVal - range * 0.1 : 0;
+      const ySpan = (topVal - bottomVal) || 1;
+
+      const W = 760;
+      const H = 310;
+      const padL = 72;
+      const padR = 24;
+      const padT = 26;
+      const padB = labels.length > 8 ? 72 : 48;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      const yOf = (v) => padT + plotH - ((v - bottomVal) / ySpan) * plotH;
+      const zeroY = yOf(0);
+
+      // Y축 눈금선 4단계
+      let gridSvg = '';
+      for (let i = 0; i <= 4; i++) {
+        const v = bottomVal + (ySpan * i) / 4;
+        const y = yOf(v);
+        gridSvg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-dasharray="${i === 0 ? '' : '3 3'}" />`;
+        gridSvg += `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b">${escapeHtml(formatShortNumber(v))}</text>`;
+      }
+
+      let seriesSvg = '';
+      let xLabelsSvg = '';
+      const n = rows.length;
+      const rotate = n > 7;
+
+      if (chartType === 'bar') {
+        const slot = plotW / Math.max(n, 1);
+        const barW = Math.max(12, Math.min(48, slot * 0.62));
+        for (let i = 0; i < n; i++) {
+          const cx = padL + slot * i + slot / 2;
+          const x = cx - barW / 2;
+          const yVal = yOf(values[i]);
+          const yTop = Math.min(yVal, zeroY);
+          const barH = Math.max(2, Math.abs(zeroY - yVal));
+          const tip = `${labels[i]} : ${formatCellNumber(values[i])}`;
+          seriesSvg += `
+            <rect class="viz-bar" x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="5" fill="url(#barGrad)">
+              <title>${escapeHtml(tip)}</title>
+            </rect>`;
+          if (n <= 12) {
+            seriesSvg += `<text x="${cx.toFixed(1)}" y="${(yTop - 6).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">${escapeHtml(formatShortNumber(values[i]))}</text>`;
+          }
+          const lbl = escapeHtml(truncateLabel(labels[i], rotate ? 10 : 12));
+          if (rotate) {
+            xLabelsSvg += `<text x="${cx.toFixed(1)}" y="${H - padB + 14}" text-anchor="end" transform="rotate(-32 ${cx.toFixed(1)} ${H - padB + 14})" font-size="11" fill="#475569">${lbl}</text>`;
+          } else {
+            xLabelsSvg += `<text x="${cx.toFixed(1)}" y="${H - padB + 18}" text-anchor="middle" font-size="11" fill="#475569">${lbl}</text>`;
+          }
+        }
+      } else {
+        // 꺾은선 그래프 (Line Chart)
+        const step = n > 1 ? plotW / (n - 1) : 0;
+        const pts = [];
+        for (let i = 0; i < n; i++) {
+          const cx = n > 1 ? padL + step * i : padL + plotW / 2;
+          const cy = yOf(values[i]);
+          pts.push({ cx, cy, v: values[i], label: labels[i] });
+        }
+        const linePath = pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.cx.toFixed(1)} ${p.cy.toFixed(1)}`).join(' ');
+        const areaPath = `${linePath} L ${pts[pts.length - 1].cx.toFixed(1)} ${zeroY.toFixed(1)} L ${pts[0].cx.toFixed(1)} ${zeroY.toFixed(1)} Z`;
+        seriesSvg += `<path d="${areaPath}" fill="rgba(37, 99, 235, 0.12)" />`;
+        seriesSvg += `<path d="${linePath}" fill="none" stroke="#2563eb" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" />`;
+
+        pts.forEach((p) => {
+          const tip = `${p.label} : ${formatCellNumber(p.v)}`;
+          seriesSvg += `
+            <circle cx="${p.cx.toFixed(1)}" cy="${p.cy.toFixed(1)}" r="4.5" fill="#2563eb" stroke="#ffffff" stroke-width="2" style="cursor:pointer">
+              <title>${escapeHtml(tip)}</title>
+            </circle>`;
+          if (n <= 12) {
+            seriesSvg += `<text x="${p.cx.toFixed(1)}" y="${(p.cy - 10).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">${escapeHtml(formatShortNumber(p.v))}</text>`;
+          }
+          const lbl = escapeHtml(truncateLabel(p.label, rotate ? 10 : 12));
+          if (rotate) {
+            xLabelsSvg += `<text x="${p.cx.toFixed(1)}" y="${H - padB + 14}" text-anchor="end" transform="rotate(-32 ${p.cx.toFixed(1)} ${H - padB + 14})" font-size="11" fill="#475569">${lbl}</text>`;
+          } else {
+            xLabelsSvg += `<text x="${p.cx.toFixed(1)}" y="${H - padB + 18}" text-anchor="middle" font-size="11" fill="#475569">${lbl}</text>`;
+          }
+        });
+      }
+
+      return `
+        <svg class="viz-svg" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="barGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#3b82f6" />
+              <stop offset="100%" stop-color="#1d4ed8" />
+            </linearGradient>
+          </defs>
+          ${gridSvg}
+          <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#cbd5e1" />
+          ${seriesSvg}
+          ${xLabelsSvg}
+          <text x="${W - padR}" y="14" text-anchor="end" font-size="11" fill="#64748b">X: ${escapeHtml(xCol)} · Y: ${escapeHtml(yCol)}${data.rows.length > 25 ? ' (상위 25건 표시)' : ''}</text>
+        </svg>`;
+    }
+
+    function appendQueryResultCard(assistantRow, data) {
+      if (!data || !data.rows || !data.rows.length) return;
+
+      const canBar = data.numericColumns.length > 0 && data.labelColumns.length > 0 && data.rows.length >= 1;
+      const canLine = canBar && data.rows.length >= 2;
+
+      let activeView = data.recommendedChart || 'table';
+      if (activeView === 'line' && !canLine) activeView = canBar ? 'bar' : 'table';
+      if (activeView === 'bar' && !canBar) activeView = 'table';
+
+      let selectedX = (data.labelColumns && data.labelColumns[0]) || data.columns[0];
+      let selectedY = (data.numericColumns && data.numericColumns[0]) || '';
+
+      const card = document.createElement('div');
+      card.className = 'viz-card';
+
+      const header = document.createElement('div');
+      header.className = 'viz-header';
+
+      const left = document.createElement('div');
+      left.className = 'viz-left';
+
+      const badge = document.createElement('span');
+      badge.className = 'pill';
+      badge.textContent = `조회 결과 ${data.rows.length}행`;
+
+      const tabs = document.createElement('div');
+      tabs.className = 'viz-tabs';
+
+      const btnTable = document.createElement('button');
+      btnTable.className = 'viz-tab';
+      btnTable.textContent = '📋 표';
+
+      const btnBar = document.createElement('button');
+      btnBar.className = 'viz-tab';
+      btnBar.textContent = '📊 막대';
+      btnBar.disabled = !canBar;
+
+      const btnLine = document.createElement('button');
+      btnLine.className = 'viz-tab';
+      btnLine.textContent = '📈 꺾은선';
+      btnLine.disabled = !canLine;
+
+      tabs.append(btnTable, btnBar, btnLine);
+      left.append(badge, tabs);
+
+      const right = document.createElement('div');
+      right.className = 'viz-right';
+
+      let ySelect = null;
+      if (data.numericColumns.length > 1) {
+        ySelect = document.createElement('select');
+        ySelect.className = 'viz-select';
+        ySelect.title = '그래프 Y축 지표 선택';
+        data.numericColumns.forEach(col => {
+          const opt = document.createElement('option');
+          opt.value = col;
+          opt.textContent = `Y축: ${col}`;
+          ySelect.appendChild(opt);
+        });
+        ySelect.addEventListener('change', () => {
+          selectedY = ySelect.value;
+          renderVizBody();
+        });
+        right.appendChild(ySelect);
+      }
+
+      const sqlToggle = document.createElement('button');
+      sqlToggle.className = 'btn-ghost';
+      sqlToggle.textContent = 'SQL 보기';
+      right.appendChild(sqlToggle);
+
+      header.append(left, right);
+
+      const body = document.createElement('div');
+      body.className = 'viz-body';
+
+      const sqlBox = document.createElement('div');
+      sqlBox.className = 'viz-sql';
+      sqlBox.textContent = data.sql || '';
+
+      sqlToggle.addEventListener('click', () => {
+        const opened = sqlBox.classList.toggle('open');
+        sqlToggle.textContent = opened ? 'SQL 숨기기' : 'SQL 보기';
+      });
+
+      function renderVizBody() {
+        btnTable.classList.toggle('active', activeView === 'table');
+        btnBar.classList.toggle('active', activeView === 'bar');
+        btnLine.classList.toggle('active', activeView === 'line');
+        if (ySelect) {
+          ySelect.style.display = activeView === 'table' ? 'none' : '';
+        }
+
+        if (activeView === 'table') {
+          body.innerHTML = buildTableHtml(data);
+        } else {
+          body.innerHTML = buildSvgChart(data, activeView, selectedX, selectedY);
+        }
+      }
+
+      btnTable.addEventListener('click', () => { activeView = 'table'; renderVizBody(); });
+      btnBar.addEventListener('click', () => { activeView = 'bar'; renderVizBody(); });
+      btnLine.addEventListener('click', () => { activeView = 'line'; renderVizBody(); });
+
+      renderVizBody();
+
+      card.append(header, body, sqlBox);
+      assistantRow.appendChild(card);
+      scrollToBottom();
     }
 
     function setStreamingState(streaming) {
@@ -820,6 +1233,9 @@
                 fullText += payload.text;
                 aiBubble.innerHTML = renderSimpleMarkdown(fullText) + '<span class="cursor"></span>';
                 scrollToBottom();
+              }
+              if (payload.table) {
+                appendQueryResultCard(aiBubble.parentElement, payload.table);
               }
             } catch (_) {
               // 비JSON 라인은 무시

@@ -1,5 +1,6 @@
 package com.example.spring_ai_quickstart.db;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -7,6 +8,7 @@ import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.beans.factory.annotation.Value;
@@ -28,6 +30,8 @@ import jakarta.annotation.PreDestroy;
  */
 @Component
 public class DatabaseAnalyticsTools {
+
+	public static final String QUERY_RESULTS_CONTEXT_KEY = "queryResults";
 
 	private static final Logger log = LoggerFactory.getLogger(DatabaseAnalyticsTools.class);
 
@@ -119,7 +123,8 @@ public class DatabaseAnalyticsTools {
 
 	@Tool(description = "PostgreSQL 사내 ERP DB에서 읽기 전용 SELECT SQL을 실행해 결과(최대 100행)를 반환합니다. INSERT/UPDATE/DELETE/DROP 등은 보안 가드레일로 차단됩니다. PostgreSQL 문법을 사용하세요.")
 	public String executeReadOnlySql(
-			@ToolParam(description = "실행할 PostgreSQL SELECT 쿼리 (세미콜론 없이 단일 SELECT 또는 WITH ... SELECT 문만 허용)") String sql) {
+			@ToolParam(description = "실행할 PostgreSQL SELECT 쿼리 (세미콜론 없이 단일 SELECT 또는 WITH ... SELECT 문만 허용)") String sql,
+			ToolContext toolContext) {
 		long startMs = System.currentTimeMillis();
 		String sanitized = sql == null ? "" : sql.trim();
 		// 끝에 세미콜론 1개만 붙은 경우는 허용하고 제거
@@ -147,6 +152,8 @@ public class DatabaseAnalyticsTools {
 			if (rows.isEmpty()) {
 				return "조회 결과가 0건입니다. 조건이나 코드값(예: status='COMPLETED')을 확인해 보세요.";
 			}
+
+			captureQueryResult(toolContext, sanitized, rows);
 
 			StringBuilder result = new StringBuilder();
 			result.append("실행된 SQL: ").append(sanitized).append("\n");
@@ -220,5 +227,80 @@ public class DatabaseAnalyticsTools {
 		catch (Exception e) {
 			log.warn("[DB-Audit] 감사 로그 저장 실패: {}", e.getMessage());
 		}
+	}
+
+	@SuppressWarnings("unchecked")
+	private void captureQueryResult(ToolContext toolContext, String sql, List<Map<String, Object>> rows) {
+		if (toolContext == null || toolContext.getContext() == null) {
+			return;
+		}
+		Object holder = toolContext.getContext().get(QUERY_RESULTS_CONTEXT_KEY);
+		if (!(holder instanceof List<?>)) {
+			return;
+		}
+
+		List<String> columns = new ArrayList<>(rows.get(0).keySet());
+		List<String> numericCols = new ArrayList<>();
+		List<String> labelCols = new ArrayList<>();
+
+		for (String col : columns) {
+			boolean hasValue = false;
+			boolean allNumeric = true;
+			for (Map<String, Object> row : rows) {
+				Object v = row.get(col);
+				if (v == null) {
+					continue;
+				}
+				hasValue = true;
+				if (!(v instanceof Number)) {
+					allNumeric = false;
+					break;
+				}
+			}
+			String lowerCol = col.toLowerCase();
+			boolean looksLikeIdOrPeriod = lowerCol.equals("id") || lowerCol.endsWith("_id")
+					|| lowerCol.contains("year") || lowerCol.contains("quarter") || lowerCol.contains("month");
+
+			if (hasValue && allNumeric && !looksLikeIdOrPeriod) {
+				numericCols.add(col);
+			}
+			else {
+				labelCols.add(col);
+			}
+		}
+
+		// 모든 컬럼이 숫자(예: quarter, total_sales)면 첫 번째 컬럼을 X축 라벨로 사용
+		if (labelCols.isEmpty() && columns.size() >= 2) {
+			String first = columns.get(0);
+			labelCols.add(first);
+			numericCols.remove(first);
+		}
+
+		// 직렬화 안전하게 행 데이터 정규화 (Date/Timestamp/BigDecimal 등)
+		List<Map<String, Object>> normalizedRows = new ArrayList<>(rows.size());
+		for (Map<String, Object> row : rows) {
+			Map<String, Object> clean = new LinkedHashMap<>();
+			for (String col : columns) {
+				Object val = row.get(col);
+				if (val == null || val instanceof Number || val instanceof Boolean || val instanceof String) {
+					clean.put(col, val);
+				}
+				else {
+					clean.put(col, val.toString());
+				}
+			}
+			normalizedRows.add(clean);
+		}
+
+		String recommended = "table";
+		if (!numericCols.isEmpty() && !labelCols.isEmpty() && rows.size() >= 2 && rows.size() <= 30) {
+			String xCol = labelCols.get(0).toLowerCase();
+			boolean timeSeries = xCol.contains("date") || xCol.contains("month") || xCol.contains("quarter")
+					|| xCol.contains("year") || xCol.contains("week") || xCol.contains("분기") || xCol.contains("월");
+			recommended = timeSeries ? "line" : "bar";
+		}
+
+		((List<QueryResultData>) holder).add(
+				new QueryResultData(sql, columns, labelCols, numericCols, recommended, normalizedRows));
 	}
 }
