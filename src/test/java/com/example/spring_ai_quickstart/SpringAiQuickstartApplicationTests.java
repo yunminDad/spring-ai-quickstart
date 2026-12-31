@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 
-import com.example.spring_ai_quickstart.db.DbMetadataCatalog;
+import com.example.spring_ai_quickstart.db.DatabaseAnalyticsTools;
 
 @SpringBootTest(properties = {
 		"spring.ai.google.genai.api-key=test-dummy-key",
@@ -15,21 +15,18 @@ import com.example.spring_ai_quickstart.db.DbMetadataCatalog;
 class SpringAiQuickstartApplicationTests {
 
 	@Autowired
-	private DbMetadataCatalog metadataCatalog;
+	private DatabaseAnalyticsTools databaseAnalyticsTools;
 
 	@Test
 	void contextLoads() {
 	}
 
 	@Test
-	void dynamicDbMetadataCatalogLoadsFromPostgres() {
-		DbMetadataCatalog.MetadataSnapshot meta = this.metadataCatalog.refresh();
-		assertThat(meta.tables()).hasSize(6);
-		assertThat(meta.foreignKeys()).hasSize(5);
-		assertThat(this.metadataCatalog.resolveColumnLabel("dept_name")).isEqualTo("부서명");
-		assertThat(this.metadataCatalog.resolveColumnLabel("total_sales")).isEqualTo("총매출");
-		assertThat(this.metadataCatalog.resolveCodeLabel("status", "COMPLETED")).isEqualTo("완료");
-		assertThat(this.metadataCatalog.resolveCodeLabel("grade", "VIP")).isEqualTo("최우수(VIP)");
+	void databaseSchemaIncludesColumnCommentsAndJoinGuide() {
+		String schema = this.databaseAnalyticsTools.getDatabaseSchema();
+		assertThat(schema).contains("부서명");
+		assertThat(schema).contains("연간목표매출");
+		assertThat(schema).contains("=== 주요 조인 관계 및 코드값 ===");
 	}
 
 }

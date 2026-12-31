@@ -23,11 +23,10 @@ import com.zaxxer.hikari.HikariDataSource;
 import jakarta.annotation.PreDestroy;
 
 /**
- * [8단계 실무 DB 연동] PostgreSQL Text-to-SQL 도구 + 5중 보안 가드레일 + 동적 메타데이터(DD/공통코드) 연동.
+ * [8단계 실무 DB 연동] PostgreSQL Text-to-SQL 도구 + 5중 보안 가드레일 + SQL 감사 로그.
  *
- * - 하드코딩 Map 제거: 컬럼 한글명·FK·공통코드·KPI 공식은 모두 DbMetadataCatalog가 PostgreSQL에서 동적으로 로드
- * - executeReadOnlySql(sql): SELECT 전용 검증 + ai_readonly 계정 격리 + 5초 타임아웃 + 최대 100행 제한
- *   + ai_sql_audit_log 감사 로그 + 결과 행/열 데이터(표·그래프용) 자동 수집
+ * - getDatabaseSchema(): 업무 6개 테이블 스키마(컬럼 코멘트 포함) + 사람이 정리한 '주요 조인 관계 및 코드값' 제공
+ * - 표/그래프 한글명: Java 하드코딩 대신 DB 컬럼 코멘트(col_description) + data_dictionary + common_codes에서 조회
  */
 @Component
 public class DatabaseAnalyticsTools {
@@ -44,18 +43,19 @@ public class DatabaseAnalyticsTools {
 			Pattern.CASE_INSENSITIVE);
 
 	private final JdbcTemplate auditJdbcTemplate;
-	private final DbMetadataCatalog metadataCatalog;
 	private final HikariDataSource readOnlyDataSource;
 	private final JdbcTemplate readOnlyJdbcTemplate;
 
+	// DB 컬럼 코멘트 + data_dictionary + common_codes 경량 캐시 (최초 1회 로드)
+	private volatile Map<String, String> columnLabelsCache;
+	private volatile Map<String, Map<String, String>> commonCodesCache;
+
 	public DatabaseAnalyticsTools(
 			JdbcTemplate primaryJdbcTemplate,
-			DbMetadataCatalog metadataCatalog,
 			@Value("${app.db.readonly.url}") String readOnlyUrl,
 			@Value("${app.db.readonly.username}") String readOnlyUser,
 			@Value("${app.db.readonly.password}") String readOnlyPassword) {
 		this.auditJdbcTemplate = primaryJdbcTemplate;
-		this.metadataCatalog = metadataCatalog;
 
 		HikariConfig config = new HikariConfig();
 		config.setPoolName("ai-readonly-pool");
@@ -79,10 +79,57 @@ public class DatabaseAnalyticsTools {
 		}
 	}
 
-	@Tool(description = "PostgreSQL 사내 ERP 데이터베이스의 테이블·컬럼 코멘트, 외래키(FK) 관계, 공통코드(common_codes), 표준 KPI 공식(data_dictionary)을 실시간으로 조회합니다. SQL을 작성하기 전에 반드시 먼저 호출하세요.")
+	@Tool(description = "PostgreSQL 사내 ERP 데이터베이스의 테이블, 컬럼(한글 코멘트 포함), 외래키(FK) 관계 및 상태 코드 정보를 조회합니다. SQL을 작성하기 전에 반드시 먼저 호출해 정확한 테이블명과 컬럼명을 확인하세요.")
 	public String getDatabaseSchema() {
-		log.info("[DB-Tool 호출됨] getDatabaseSchema() — DbMetadataCatalog 실시간 조회");
-		return this.metadataCatalog.buildSchemaPromptText();
+		log.info("[DB-Tool 호출됨] getDatabaseSchema()");
+
+		String sql = """
+				SELECT c.table_name,
+				       c.column_name,
+				       c.data_type,
+				       COALESCE(obj_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, 'pg_class'), '') AS table_comment,
+				       COALESCE(col_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, c.ordinal_position), '') AS column_comment
+				FROM information_schema.columns c
+				WHERE c.table_schema = 'public'
+				  AND c.table_name IN ('departments', 'employees', 'customers', 'products', 'orders', 'order_items')
+				ORDER BY c.table_name, c.ordinal_position
+				""";
+
+		List<Map<String, Object>> rows = this.readOnlyJdbcTemplate.queryForList(sql);
+		Map<String, StringBuilder> grouped = new LinkedHashMap<>();
+		for (Map<String, Object> row : rows) {
+			String table = String.valueOf(row.get("table_name"));
+			String col = String.valueOf(row.get("column_name"));
+			String type = String.valueOf(row.get("data_type"));
+			String tComment = String.valueOf(row.get("table_comment"));
+			String cComment = String.valueOf(row.get("column_comment"));
+
+			String colText = cComment.isBlank()
+					? col + "(" + type + ")"
+					: col + "(" + type + ", " + cComment + ")";
+
+			grouped.computeIfAbsent(table, k -> new StringBuilder()
+					.append("- ").append(k)
+					.append(tComment.isBlank() ? "" : " (" + tComment + ")")
+					.append(": "))
+					.append(colText).append(", ");
+		}
+
+		StringBuilder sb = new StringBuilder();
+		sb.append("=== PostgreSQL ERP 스키마 (데이터 기간: 2026-01-01 ~ 2026-12-31) ===\n");
+		grouped.values().forEach(line -> sb.append(line).append("\n"));
+		sb.append("""
+				=== 주요 조인 관계 및 코드값 ===
+				- employees.dept_id -> departments.dept_id
+				- orders.customer_id -> customers.customer_id
+				- orders.emp_id -> employees.emp_id
+				- order_items.order_id -> orders.order_id
+				- order_items.product_id -> products.product_id
+				- orders.status 값: 'COMPLETED'(완료 매출), 'RETURNED'(반품), 'CANCELLED'(취소), 'PENDING'(대기)
+				- customers.grade 값: 'VIP', 'GOLD', 'SILVER', 'BRONZE'
+				- 매출 집계 시 보통 status = 'COMPLETED'를 기준으로 하며, 금액 단위는 원(KRW)입니다.
+				""");
+		return sb.toString();
 	}
 
 	@Tool(description = "PostgreSQL 사내 ERP DB에서 읽기 전용 SELECT SQL을 실행해 결과(최대 100행)를 반환합니다. INSERT/UPDATE/DELETE/DROP 등은 보안 가드레일로 차단됩니다. PostgreSQL 문법을 사용하세요.")
@@ -113,7 +160,7 @@ public class DatabaseAnalyticsTools {
 			recordAuditLog(sanitized, "SUCCESS", rows.size(), elapsed, null);
 
 			if (rows.isEmpty()) {
-				return "조회 결과가 0건입니다. 조건이나 공통코드(예: status='COMPLETED')를 확인해 보세요.";
+				return "조회 결과가 0건입니다. 조건이나 코드값(예: status='COMPLETED')을 확인해 보세요.";
 			}
 
 			captureQueryResult(toolContext, sanitized, rows);
@@ -219,12 +266,14 @@ public class DatabaseAnalyticsTools {
 		Map<Long, String> customerNames = (!hasCustomerName && hasAnyColumn(rawColumns, "customer_id"))
 				? loadIdNameMap("SELECT customer_id, customer_name FROM customers") : Map.of();
 
-		// DB 컬럼 코멘트 + data_dictionary에서 동적으로 한글 컬럼명 조회
+		Map<String, String> colLabels = getColumnLabels();
+		Map<String, Map<String, String>> codeGroups = getCommonCodes();
+
 		List<String> displayColumns = new ArrayList<>(rawColumns.size());
 		Map<String, String> rawToDisplay = new LinkedHashMap<>();
 		for (String rawCol : rawColumns) {
-			String baseLabel = resolveDynamicColumnLabel(rawCol, !deptNames.isEmpty(), !empNames.isEmpty(),
-					!productNames.isEmpty(), !customerNames.isEmpty());
+			String baseLabel = resolveColumnLabel(rawCol, colLabels,
+					!deptNames.isEmpty(), !empNames.isEmpty(), !productNames.isEmpty(), !customerNames.isEmpty());
 			String uniqueLabel = baseLabel;
 			int suffix = 2;
 			while (displayColumns.contains(uniqueLabel)) {
@@ -234,13 +283,12 @@ public class DatabaseAnalyticsTools {
 			rawToDisplay.put(rawCol, uniqueLabel);
 		}
 
-		// 행 데이터 정규화 (ID->명칭 치환 + common_codes 기반 코드명 변환)
 		List<Map<String, Object>> normalizedRows = new ArrayList<>(rows.size());
 		for (Map<String, Object> row : rows) {
 			Map<String, Object> clean = new LinkedHashMap<>();
 			for (String rawCol : rawColumns) {
 				String displayCol = rawToDisplay.get(rawCol);
-				Object resolved = resolveDisplayValue(rawCol, row.get(rawCol),
+				Object resolved = resolveDisplayValue(rawCol, row.get(rawCol), codeGroups,
 						deptNames, empNames, productNames, customerNames);
 				clean.put(displayCol, resolved);
 			}
@@ -300,22 +348,95 @@ public class DatabaseAnalyticsTools {
 				new QueryResultData(sql, displayColumns, labelCols, numericCols, recommended, normalizedRows));
 	}
 
-	private String resolveDynamicColumnLabel(String rawCol, boolean replacedDept, boolean replacedEmp,
-			boolean replacedProduct, boolean replacedCustomer) {
+	/**
+	 * PostgreSQL 컬럼 코멘트(col_description) + data_dictionary에서 컬럼 한글명 1회 로드
+	 */
+	private Map<String, String> getColumnLabels() {
+		if (this.columnLabelsCache != null) {
+			return this.columnLabelsCache;
+		}
+		synchronized (this) {
+			if (this.columnLabelsCache != null) {
+				return this.columnLabelsCache;
+			}
+			Map<String, String> labels = new LinkedHashMap<>();
+			try {
+				List<Map<String, Object>> colComments = this.readOnlyJdbcTemplate.queryForList("""
+						SELECT c.column_name,
+						       COALESCE(col_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, c.ordinal_position), '') AS col_comment
+						  FROM information_schema.columns c
+						 WHERE c.table_schema = 'public'
+						   AND c.table_name IN ('departments', 'employees', 'customers', 'products', 'orders', 'order_items')
+						""");
+				for (Map<String, Object> r : colComments) {
+					String col = String.valueOf(r.get("column_name")).toLowerCase(Locale.ROOT);
+					String comment = String.valueOf(r.get("col_comment"));
+					if (!comment.isBlank()) {
+						labels.putIfAbsent(col, comment);
+					}
+				}
+				List<Map<String, Object>> ddRows = this.readOnlyJdbcTemplate.queryForList(
+						"SELECT term_key, korean_name FROM data_dictionary");
+				for (Map<String, Object> r : ddRows) {
+					labels.putIfAbsent(
+							String.valueOf(r.get("term_key")).toLowerCase(Locale.ROOT),
+							String.valueOf(r.get("korean_name")));
+				}
+			}
+			catch (Exception e) {
+				log.warn("[DB-Tool] 컬럼 코멘트/DD 조회 건너뜀: {}", e.getMessage());
+			}
+			this.columnLabelsCache = labels;
+			return labels;
+		}
+	}
+
+	/**
+	 * common_codes 테이블에서 공통코드 한글명 1회 로드
+	 */
+	private Map<String, Map<String, String>> getCommonCodes() {
+		if (this.commonCodesCache != null) {
+			return this.commonCodesCache;
+		}
+		synchronized (this) {
+			if (this.commonCodesCache != null) {
+				return this.commonCodesCache;
+			}
+			Map<String, Map<String, String>> groups = new LinkedHashMap<>();
+			try {
+				List<Map<String, Object>> rows = this.readOnlyJdbcTemplate.queryForList(
+						"SELECT group_code, code_value, code_name FROM common_codes");
+				for (Map<String, Object> r : rows) {
+					String group = String.valueOf(r.get("group_code"));
+					String val = String.valueOf(r.get("code_value")).toUpperCase(Locale.ROOT);
+					String name = String.valueOf(r.get("code_name"));
+					groups.computeIfAbsent(group, k -> new LinkedHashMap<>()).put(val, name);
+				}
+			}
+			catch (Exception e) {
+				log.warn("[DB-Tool] common_codes 조회 건너뜀: {}", e.getMessage());
+			}
+			this.commonCodesCache = groups;
+			return groups;
+		}
+	}
+
+	private String resolveColumnLabel(String rawCol, Map<String, String> colLabels,
+			boolean replacedDept, boolean replacedEmp, boolean replacedProduct, boolean replacedCustomer) {
 		String lower = rawCol.toLowerCase(Locale.ROOT);
 		if (lower.equals("dept_id") && replacedDept) {
-			return this.metadataCatalog.resolveColumnLabel("dept_name");
+			return colLabels.getOrDefault("dept_name", "부서명");
 		}
 		if (lower.equals("emp_id") && replacedEmp) {
-			return this.metadataCatalog.resolveColumnLabel("emp_name");
+			return colLabels.getOrDefault("emp_name", "사원명");
 		}
 		if (lower.equals("product_id") && replacedProduct) {
-			return this.metadataCatalog.resolveColumnLabel("product_name");
+			return colLabels.getOrDefault("product_name", "상품명");
 		}
 		if (lower.equals("customer_id") && replacedCustomer) {
-			return this.metadataCatalog.resolveColumnLabel("customer_name");
+			return colLabels.getOrDefault("customer_name", "고객사명");
 		}
-		return this.metadataCatalog.resolveColumnLabel(rawCol);
+		return colLabels.getOrDefault(lower, rawCol);
 	}
 
 	private boolean hasAnyColumn(List<String> columns, String... candidates) {
@@ -347,7 +468,7 @@ public class DatabaseAnalyticsTools {
 		return map;
 	}
 
-	private Object resolveDisplayValue(String rawCol, Object val,
+	private Object resolveDisplayValue(String rawCol, Object val, Map<String, Map<String, String>> codeGroups,
 			Map<Long, String> deptNames, Map<Long, String> empNames,
 			Map<Long, String> productNames, Map<Long, String> customerNames) {
 		if (val == null) {
@@ -371,7 +492,14 @@ public class DatabaseAnalyticsTools {
 			return val;
 		}
 		if (val instanceof String str) {
-			return this.metadataCatalog.resolveCodeLabel(rawCol, str);
+			String key = str.trim().toUpperCase(Locale.ROOT);
+			if ((lower.equals("status") || lower.contains("상태")) && codeGroups.containsKey("ORDER_STATUS")) {
+				return codeGroups.get("ORDER_STATUS").getOrDefault(key, str);
+			}
+			if ((lower.equals("grade") || lower.contains("등급")) && codeGroups.containsKey("CUSTOMER_GRADE")) {
+				return codeGroups.get("CUSTOMER_GRADE").getOrDefault(key, str);
+			}
+			return str;
 		}
 		if (val instanceof Boolean) {
 			return val;
