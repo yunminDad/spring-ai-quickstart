@@ -42,6 +42,61 @@ public class DatabaseAnalyticsTools {
 			"\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|EXECUTE|CALL|DO|MERGE|LOCK|VACUUM|SET|RESET|PG_SLEEP|PG_READ_FILE|PG_TERMINATE_BACKEND)\\b",
 			Pattern.CASE_INSENSITIVE);
 
+	// 영문 컬럼명이 그대로 반환될 경우 표/그래프에 보기 좋은 한글명으로 자동 변환
+	private static final Map<String, String> COLUMN_KOREAN_LABELS = Map.ofEntries(
+			Map.entry("dept_id", "부서명"),
+			Map.entry("dept_name", "부서명"),
+			Map.entry("region", "지역"),
+			Map.entry("annual_quota", "연간목표매출"),
+			Map.entry("emp_id", "사원명"),
+			Map.entry("emp_name", "사원명"),
+			Map.entry("position", "직급"),
+			Map.entry("hire_date", "입사일"),
+			Map.entry("customer_id", "고객사명"),
+			Map.entry("customer_name", "고객사명"),
+			Map.entry("grade", "고객등급"),
+			Map.entry("city", "도시"),
+			Map.entry("industry", "업종"),
+			Map.entry("joined_date", "가입일"),
+			Map.entry("product_id", "상품명"),
+			Map.entry("product_name", "상품명"),
+			Map.entry("category", "카테고리"),
+			Map.entry("unit_price", "단가"),
+			Map.entry("cost_price", "원가"),
+			Map.entry("stock_qty", "재고수량"),
+			Map.entry("order_id", "주문ID"),
+			Map.entry("order_no", "주문번호"),
+			Map.entry("order_date", "주문일"),
+			Map.entry("status", "주문상태"),
+			Map.entry("discount_percent", "할인율(%)"),
+			Map.entry("total_amount", "총금액"),
+			Map.entry("item_id", "품목ID"),
+			Map.entry("quantity", "수량"),
+			Map.entry("line_total", "품목소계"),
+			Map.entry("year", "연도"),
+			Map.entry("quarter", "분기"),
+			Map.entry("month", "월"),
+			Map.entry("total_sales", "총매출"),
+			Map.entry("total_revenue", "총매출"),
+			Map.entry("sales", "매출"),
+			Map.entry("revenue", "매출"),
+			Map.entry("order_count", "주문건수"),
+			Map.entry("total_orders", "주문건수"),
+			Map.entry("return_count", "반품건수"),
+			Map.entry("returned_orders", "반품건수"),
+			Map.entry("return_rate", "반품률(%)"),
+			Map.entry("achievement_rate", "달성률(%)"),
+			Map.entry("avg_order_value", "평균주문금액"),
+			Map.entry("count", "건수"),
+			Map.entry("sum", "합계"),
+			Map.entry("avg", "평균"));
+
+	private static final Map<String, String> STATUS_KOREAN_LABELS = Map.of(
+			"COMPLETED", "완료",
+			"RETURNED", "반품",
+			"CANCELLED", "취소",
+			"PENDING", "대기");
+
 	private final JdbcTemplate auditJdbcTemplate;
 	private final HikariDataSource readOnlyDataSource;
 	private final JdbcTemplate readOnlyJdbcTemplate;
@@ -239,15 +294,62 @@ public class DatabaseAnalyticsTools {
 			return;
 		}
 
-		List<String> columns = new ArrayList<>(rows.get(0).keySet());
+		List<String> rawColumns = new ArrayList<>(rows.get(0).keySet());
+
+		// 혹시 AI가 dept_id / emp_id / product_id / customer_id를 조회했는데 이름 컬럼이 빠져 있다면
+		// 마스터 테이블에서 ID -> 실제 이름 맵을 조회해 숫자를 이름으로 자동 치환
+		boolean hasDeptName = hasAnyColumn(rawColumns, "dept_name", "부서명", "부서");
+		boolean hasEmpName = hasAnyColumn(rawColumns, "emp_name", "사원명", "직원명", "담당자", "담당직원");
+		boolean hasProductName = hasAnyColumn(rawColumns, "product_name", "상품명", "제품명");
+		boolean hasCustomerName = hasAnyColumn(rawColumns, "customer_name", "고객명", "고객사명", "고객사");
+
+		Map<Long, String> deptNames = (!hasDeptName && hasAnyColumn(rawColumns, "dept_id"))
+				? loadIdNameMap("SELECT dept_id, dept_name FROM departments") : Map.of();
+		Map<Long, String> empNames = (!hasEmpName && hasAnyColumn(rawColumns, "emp_id"))
+				? loadIdNameMap("SELECT emp_id, emp_name FROM employees") : Map.of();
+		Map<Long, String> productNames = (!hasProductName && hasAnyColumn(rawColumns, "product_id"))
+				? loadIdNameMap("SELECT product_id, product_name FROM products") : Map.of();
+		Map<Long, String> customerNames = (!hasCustomerName && hasAnyColumn(rawColumns, "customer_id"))
+				? loadIdNameMap("SELECT customer_id, customer_name FROM customers") : Map.of();
+
+		// 영문 컬럼명 -> 한글 표시명 매핑 (중복 이름 충돌 방지)
+		List<String> displayColumns = new ArrayList<>(rawColumns.size());
+		Map<String, String> rawToDisplay = new LinkedHashMap<>();
+		for (String rawCol : rawColumns) {
+			String baseLabel = toKoreanColumnLabel(rawCol, hasDeptName, hasEmpName, hasProductName, hasCustomerName);
+			String uniqueLabel = baseLabel;
+			int suffix = 2;
+			while (displayColumns.contains(uniqueLabel)) {
+				uniqueLabel = baseLabel + "(" + suffix++ + ")";
+			}
+			displayColumns.add(uniqueLabel);
+			rawToDisplay.put(rawCol, uniqueLabel);
+		}
+
+		// 행 데이터 정규화 (ID->명칭 치환, 상태코드 한글화, 직렬화 안전한 타입 변환)
+		List<Map<String, Object>> normalizedRows = new ArrayList<>(rows.size());
+		for (Map<String, Object> row : rows) {
+			Map<String, Object> clean = new LinkedHashMap<>();
+			for (String rawCol : rawColumns) {
+				String displayCol = rawToDisplay.get(rawCol);
+				Object val = row.get(rawCol);
+				Object resolved = resolveDisplayValue(rawCol, val, deptNames, empNames, productNames, customerNames);
+				clean.put(displayCol, resolved);
+			}
+			normalizedRows.add(clean);
+		}
+
+		// 라벨 컬럼(X축) vs 숫자 컬럼(Y축) 자동 판별
 		List<String> numericCols = new ArrayList<>();
 		List<String> labelCols = new ArrayList<>();
 
-		for (String col : columns) {
+		for (int i = 0; i < rawColumns.size(); i++) {
+			String rawCol = rawColumns.get(i);
+			String displayCol = displayColumns.get(i);
 			boolean hasValue = false;
 			boolean allNumeric = true;
-			for (Map<String, Object> row : rows) {
-				Object v = row.get(col);
+			for (Map<String, Object> row : normalizedRows) {
+				Object v = row.get(displayCol);
 				if (v == null) {
 					continue;
 				}
@@ -257,50 +359,124 @@ public class DatabaseAnalyticsTools {
 					break;
 				}
 			}
-			String lowerCol = col.toLowerCase();
-			boolean looksLikeIdOrPeriod = lowerCol.equals("id") || lowerCol.endsWith("_id")
-					|| lowerCol.contains("year") || lowerCol.contains("quarter") || lowerCol.contains("month");
+
+			String lowerRaw = rawCol.toLowerCase();
+			String lowerDisp = displayCol.toLowerCase();
+			boolean looksLikeIdOrPeriod = lowerRaw.equals("id") || lowerRaw.endsWith("_id")
+					|| lowerRaw.contains("year") || lowerRaw.contains("quarter") || lowerRaw.contains("month")
+					|| lowerDisp.endsWith("id") || lowerDisp.contains("연도") || lowerDisp.contains("분기")
+					|| lowerDisp.equals("월") || lowerDisp.endsWith("월");
 
 			if (hasValue && allNumeric && !looksLikeIdOrPeriod) {
-				numericCols.add(col);
+				numericCols.add(displayCol);
 			}
 			else {
-				labelCols.add(col);
+				labelCols.add(displayCol);
 			}
 		}
 
-		// 모든 컬럼이 숫자(예: quarter, total_sales)면 첫 번째 컬럼을 X축 라벨로 사용
-		if (labelCols.isEmpty() && columns.size() >= 2) {
-			String first = columns.get(0);
+		// 모든 컬럼이 숫자(예: 분기, 총매출)면 첫 번째 컬럼을 X축 라벨로 사용
+		if (labelCols.isEmpty() && displayColumns.size() >= 2) {
+			String first = displayColumns.get(0);
 			labelCols.add(first);
 			numericCols.remove(first);
 		}
 
-		// 직렬화 안전하게 행 데이터 정규화 (Date/Timestamp/BigDecimal 등)
-		List<Map<String, Object>> normalizedRows = new ArrayList<>(rows.size());
-		for (Map<String, Object> row : rows) {
-			Map<String, Object> clean = new LinkedHashMap<>();
-			for (String col : columns) {
-				Object val = row.get(col);
-				if (val == null || val instanceof Number || val instanceof Boolean || val instanceof String) {
-					clean.put(col, val);
-				}
-				else {
-					clean.put(col, val.toString());
-				}
-			}
-			normalizedRows.add(clean);
-		}
-
 		String recommended = "table";
-		if (!numericCols.isEmpty() && !labelCols.isEmpty() && rows.size() >= 2 && rows.size() <= 30) {
+		if (!numericCols.isEmpty() && !labelCols.isEmpty() && normalizedRows.size() >= 2 && normalizedRows.size() <= 30) {
 			String xCol = labelCols.get(0).toLowerCase();
 			boolean timeSeries = xCol.contains("date") || xCol.contains("month") || xCol.contains("quarter")
-					|| xCol.contains("year") || xCol.contains("week") || xCol.contains("분기") || xCol.contains("월");
+					|| xCol.contains("year") || xCol.contains("week")
+					|| xCol.contains("분기") || xCol.contains("월") || xCol.contains("연도") || xCol.contains("일");
 			recommended = timeSeries ? "line" : "bar";
 		}
 
 		((List<QueryResultData>) holder).add(
-				new QueryResultData(sql, columns, labelCols, numericCols, recommended, normalizedRows));
+				new QueryResultData(sql, displayColumns, labelCols, numericCols, recommended, normalizedRows));
+	}
+
+	private boolean hasAnyColumn(List<String> columns, String... candidates) {
+		for (String col : columns) {
+			String lower = col.toLowerCase();
+			for (String candidate : candidates) {
+				if (lower.equals(candidate.toLowerCase())) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private Map<Long, String> loadIdNameMap(String sql) {
+		Map<Long, String> map = new LinkedHashMap<>();
+		try {
+			List<Map<String, Object>> list = this.readOnlyJdbcTemplate.queryForList(sql);
+			for (Map<String, Object> row : list) {
+				List<Object> vals = new ArrayList<>(row.values());
+				if (vals.size() >= 2 && vals.get(0) instanceof Number idNum && vals.get(1) != null) {
+					map.put(idNum.longValue(), vals.get(1).toString());
+				}
+			}
+		}
+		catch (Exception e) {
+			log.warn("[DB-Tool] ID->명칭 매핑 로드 건너뜀: {}", e.getMessage());
+		}
+		return map;
+	}
+
+	private String toKoreanColumnLabel(String rawCol, boolean hasDeptName, boolean hasEmpName,
+			boolean hasProductName, boolean hasCustomerName) {
+		String lower = rawCol.toLowerCase();
+		// 이미 이름 컬럼이 별도로 있으면 ID 컬럼은 '부서ID' 등으로 구분
+		if (lower.equals("dept_id") && hasDeptName) {
+			return "부서ID";
+		}
+		if (lower.equals("emp_id") && hasEmpName) {
+			return "사원ID";
+		}
+		if (lower.equals("product_id") && hasProductName) {
+			return "상품ID";
+		}
+		if (lower.equals("customer_id") && hasCustomerName) {
+			return "고객ID";
+		}
+		return COLUMN_KOREAN_LABELS.getOrDefault(lower, rawCol);
+	}
+
+	private Object resolveDisplayValue(String rawCol, Object val,
+			Map<Long, String> deptNames, Map<Long, String> empNames,
+			Map<Long, String> productNames, Map<Long, String> customerNames) {
+		if (val == null) {
+			return null;
+		}
+		String lower = rawCol.toLowerCase();
+		if (val instanceof Number num) {
+			long id = num.longValue();
+			if (lower.equals("dept_id") && deptNames.containsKey(id)) {
+				return deptNames.get(id);
+			}
+			if (lower.equals("emp_id") && empNames.containsKey(id)) {
+				return empNames.get(id);
+			}
+			if (lower.equals("product_id") && productNames.containsKey(id)) {
+				return productNames.get(id);
+			}
+			if (lower.equals("customer_id") && customerNames.containsKey(id)) {
+				return customerNames.get(id);
+			}
+			return val;
+		}
+		if (val instanceof String str) {
+			String trimmed = str.trim();
+			if ((lower.equals("status") || lower.contains("상태"))
+					&& STATUS_KOREAN_LABELS.containsKey(trimmed.toUpperCase())) {
+				return STATUS_KOREAN_LABELS.get(trimmed.toUpperCase());
+			}
+			return str;
+		}
+		if (val instanceof Boolean) {
+			return val;
+		}
+		return val.toString();
 	}
 }
