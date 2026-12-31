@@ -3,6 +3,7 @@ package com.example.spring_ai_quickstart.db;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -22,11 +23,11 @@ import com.zaxxer.hikari.HikariDataSource;
 import jakarta.annotation.PreDestroy;
 
 /**
- * [8단계 실무 DB 연동] PostgreSQL Text-to-SQL 도구 + 5중 보안 가드레일 + SQL 감사 로그.
+ * [8단계 실무 DB 연동] PostgreSQL Text-to-SQL 도구 + 5중 보안 가드레일 + 동적 메타데이터(DD/공통코드) 연동.
  *
- * - getDatabaseSchema(): PostgreSQL 메타데이터에서 업무 6개 테이블의 스키마와 관계 설명 조회
+ * - 하드코딩 Map 제거: 컬럼 한글명·FK·공통코드·KPI 공식은 모두 DbMetadataCatalog가 PostgreSQL에서 동적으로 로드
  * - executeReadOnlySql(sql): SELECT 전용 검증 + ai_readonly 계정 격리 + 5초 타임아웃 + 최대 100행 제한
- *   + ai_sql_audit_log 테이블 감사 로그 기록
+ *   + ai_sql_audit_log 감사 로그 + 결과 행/열 데이터(표·그래프용) 자동 수집
  */
 @Component
 public class DatabaseAnalyticsTools {
@@ -42,71 +43,19 @@ public class DatabaseAnalyticsTools {
 			"\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|EXECUTE|CALL|DO|MERGE|LOCK|VACUUM|SET|RESET|PG_SLEEP|PG_READ_FILE|PG_TERMINATE_BACKEND)\\b",
 			Pattern.CASE_INSENSITIVE);
 
-	// 영문 컬럼명이 그대로 반환될 경우 표/그래프에 보기 좋은 한글명으로 자동 변환
-	private static final Map<String, String> COLUMN_KOREAN_LABELS = Map.ofEntries(
-			Map.entry("dept_id", "부서명"),
-			Map.entry("dept_name", "부서명"),
-			Map.entry("region", "지역"),
-			Map.entry("annual_quota", "연간목표매출"),
-			Map.entry("emp_id", "사원명"),
-			Map.entry("emp_name", "사원명"),
-			Map.entry("position", "직급"),
-			Map.entry("hire_date", "입사일"),
-			Map.entry("customer_id", "고객사명"),
-			Map.entry("customer_name", "고객사명"),
-			Map.entry("grade", "고객등급"),
-			Map.entry("city", "도시"),
-			Map.entry("industry", "업종"),
-			Map.entry("joined_date", "가입일"),
-			Map.entry("product_id", "상품명"),
-			Map.entry("product_name", "상품명"),
-			Map.entry("category", "카테고리"),
-			Map.entry("unit_price", "단가"),
-			Map.entry("cost_price", "원가"),
-			Map.entry("stock_qty", "재고수량"),
-			Map.entry("order_id", "주문ID"),
-			Map.entry("order_no", "주문번호"),
-			Map.entry("order_date", "주문일"),
-			Map.entry("status", "주문상태"),
-			Map.entry("discount_percent", "할인율(%)"),
-			Map.entry("total_amount", "총금액"),
-			Map.entry("item_id", "품목ID"),
-			Map.entry("quantity", "수량"),
-			Map.entry("line_total", "품목소계"),
-			Map.entry("year", "연도"),
-			Map.entry("quarter", "분기"),
-			Map.entry("month", "월"),
-			Map.entry("total_sales", "총매출"),
-			Map.entry("total_revenue", "총매출"),
-			Map.entry("sales", "매출"),
-			Map.entry("revenue", "매출"),
-			Map.entry("order_count", "주문건수"),
-			Map.entry("total_orders", "주문건수"),
-			Map.entry("return_count", "반품건수"),
-			Map.entry("returned_orders", "반품건수"),
-			Map.entry("return_rate", "반품률(%)"),
-			Map.entry("achievement_rate", "달성률(%)"),
-			Map.entry("avg_order_value", "평균주문금액"),
-			Map.entry("count", "건수"),
-			Map.entry("sum", "합계"),
-			Map.entry("avg", "평균"));
-
-	private static final Map<String, String> STATUS_KOREAN_LABELS = Map.of(
-			"COMPLETED", "완료",
-			"RETURNED", "반품",
-			"CANCELLED", "취소",
-			"PENDING", "대기");
-
 	private final JdbcTemplate auditJdbcTemplate;
+	private final DbMetadataCatalog metadataCatalog;
 	private final HikariDataSource readOnlyDataSource;
 	private final JdbcTemplate readOnlyJdbcTemplate;
 
 	public DatabaseAnalyticsTools(
 			JdbcTemplate primaryJdbcTemplate,
+			DbMetadataCatalog metadataCatalog,
 			@Value("${app.db.readonly.url}") String readOnlyUrl,
 			@Value("${app.db.readonly.username}") String readOnlyUser,
 			@Value("${app.db.readonly.password}") String readOnlyPassword) {
 		this.auditJdbcTemplate = primaryJdbcTemplate;
+		this.metadataCatalog = metadataCatalog;
 
 		HikariConfig config = new HikariConfig();
 		config.setPoolName("ai-readonly-pool");
@@ -130,50 +79,10 @@ public class DatabaseAnalyticsTools {
 		}
 	}
 
-	@Tool(description = "PostgreSQL 사내 ERP 데이터베이스의 테이블, 컬럼, 외래키(FK) 관계 및 상태 코드 정보를 조회합니다. SQL을 작성하기 전에 반드시 먼저 호출해 정확한 테이블명과 컬럼명을 확인하세요.")
+	@Tool(description = "PostgreSQL 사내 ERP 데이터베이스의 테이블·컬럼 코멘트, 외래키(FK) 관계, 공통코드(common_codes), 표준 KPI 공식(data_dictionary)을 실시간으로 조회합니다. SQL을 작성하기 전에 반드시 먼저 호출하세요.")
 	public String getDatabaseSchema() {
-		log.info("[DB-Tool 호출됨] getDatabaseSchema()");
-
-		String sql = """
-				SELECT c.table_name,
-				       c.column_name,
-				       c.data_type,
-				       COALESCE(obj_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, 'pg_class'), '') AS table_comment
-				FROM information_schema.columns c
-				WHERE c.table_schema = 'public'
-				  AND c.table_name IN ('departments', 'employees', 'customers', 'products', 'orders', 'order_items')
-				ORDER BY c.table_name, c.ordinal_position
-				""";
-
-		List<Map<String, Object>> rows = this.readOnlyJdbcTemplate.queryForList(sql);
-		Map<String, StringBuilder> grouped = new LinkedHashMap<>();
-		for (Map<String, Object> row : rows) {
-			String table = String.valueOf(row.get("table_name"));
-			String col = String.valueOf(row.get("column_name"));
-			String type = String.valueOf(row.get("data_type"));
-			String comment = String.valueOf(row.get("table_comment"));
-			grouped.computeIfAbsent(table, k -> new StringBuilder()
-					.append("- ").append(k)
-					.append(comment.isBlank() ? "" : " (" + comment + ")")
-					.append(": "))
-					.append(col).append("(").append(type).append("), ");
-		}
-
-		StringBuilder sb = new StringBuilder();
-		sb.append("=== PostgreSQL ERP 스키마 (데이터 기간: 2026-01-01 ~ 2026-12-31) ===\n");
-		grouped.values().forEach(line -> sb.append(line).append("\n"));
-		sb.append("""
-				=== 주요 조인 관계 및 코드값 ===
-				- employees.dept_id -> departments.dept_id
-				- orders.customer_id -> customers.customer_id
-				- orders.emp_id -> employees.emp_id
-				- order_items.order_id -> orders.order_id
-				- order_items.product_id -> products.product_id
-				- orders.status 값: 'COMPLETED'(완료 매출), 'RETURNED'(반품), 'CANCELLED'(취소), 'PENDING'(대기)
-				- customers.grade 값: 'VIP', 'GOLD', 'SILVER', 'BRONZE'
-				- 매출 집계 시 보통 status = 'COMPLETED'를 기준으로 하며, 금액 단위는 원(KRW)입니다.
-				""");
-		return sb.toString();
+		log.info("[DB-Tool 호출됨] getDatabaseSchema() — DbMetadataCatalog 실시간 조회");
+		return this.metadataCatalog.buildSchemaPromptText();
 	}
 
 	@Tool(description = "PostgreSQL 사내 ERP DB에서 읽기 전용 SELECT SQL을 실행해 결과(최대 100행)를 반환합니다. INSERT/UPDATE/DELETE/DROP 등은 보안 가드레일로 차단됩니다. PostgreSQL 문법을 사용하세요.")
@@ -182,7 +91,6 @@ public class DatabaseAnalyticsTools {
 			ToolContext toolContext) {
 		long startMs = System.currentTimeMillis();
 		String sanitized = sql == null ? "" : sql.trim();
-		// 끝에 세미콜론 1개만 붙은 경우는 허용하고 제거
 		if (sanitized.endsWith(";")) {
 			sanitized = sanitized.substring(0, sanitized.length() - 1).trim();
 		}
@@ -205,7 +113,7 @@ public class DatabaseAnalyticsTools {
 			recordAuditLog(sanitized, "SUCCESS", rows.size(), elapsed, null);
 
 			if (rows.isEmpty()) {
-				return "조회 결과가 0건입니다. 조건이나 코드값(예: status='COMPLETED')을 확인해 보세요.";
+				return "조회 결과가 0건입니다. 조건이나 공통코드(예: status='COMPLETED')를 확인해 보세요.";
 			}
 
 			captureQueryResult(toolContext, sanitized, rows);
@@ -262,7 +170,7 @@ public class DatabaseAnalyticsTools {
 		if (sql.contains(";")) {
 			return "세미콜론(;)을 이용한 다중 SQL 문장은 허용되지 않습니다.";
 		}
-		String upper = sql.toUpperCase();
+		String upper = sql.toUpperCase(Locale.ROOT);
 		if (!upper.matches("(?s)^(SELECT|WITH)\\s+.*")) {
 			return "SELECT 또는 WITH 문으로 시작하는 조회 쿼리만 허용됩니다.";
 		}
@@ -296,8 +204,7 @@ public class DatabaseAnalyticsTools {
 
 		List<String> rawColumns = new ArrayList<>(rows.get(0).keySet());
 
-		// 혹시 AI가 dept_id / emp_id / product_id / customer_id를 조회했는데 이름 컬럼이 빠져 있다면
-		// 마스터 테이블에서 ID -> 실제 이름 맵을 조회해 숫자를 이름으로 자동 치환
+		// AI가 JOIN을 빠뜨리고 ID만 조회한 경우에만 마스터 테이블에서 이름 보강
 		boolean hasDeptName = hasAnyColumn(rawColumns, "dept_name", "부서명", "부서");
 		boolean hasEmpName = hasAnyColumn(rawColumns, "emp_name", "사원명", "직원명", "담당자", "담당직원");
 		boolean hasProductName = hasAnyColumn(rawColumns, "product_name", "상품명", "제품명");
@@ -312,11 +219,12 @@ public class DatabaseAnalyticsTools {
 		Map<Long, String> customerNames = (!hasCustomerName && hasAnyColumn(rawColumns, "customer_id"))
 				? loadIdNameMap("SELECT customer_id, customer_name FROM customers") : Map.of();
 
-		// 영문 컬럼명 -> 한글 표시명 매핑 (중복 이름 충돌 방지)
+		// DB 컬럼 코멘트 + data_dictionary에서 동적으로 한글 컬럼명 조회
 		List<String> displayColumns = new ArrayList<>(rawColumns.size());
 		Map<String, String> rawToDisplay = new LinkedHashMap<>();
 		for (String rawCol : rawColumns) {
-			String baseLabel = toKoreanColumnLabel(rawCol, hasDeptName, hasEmpName, hasProductName, hasCustomerName);
+			String baseLabel = resolveDynamicColumnLabel(rawCol, !deptNames.isEmpty(), !empNames.isEmpty(),
+					!productNames.isEmpty(), !customerNames.isEmpty());
 			String uniqueLabel = baseLabel;
 			int suffix = 2;
 			while (displayColumns.contains(uniqueLabel)) {
@@ -326,23 +234,21 @@ public class DatabaseAnalyticsTools {
 			rawToDisplay.put(rawCol, uniqueLabel);
 		}
 
-		// 행 데이터 정규화 (ID->명칭 치환, 상태코드 한글화, 직렬화 안전한 타입 변환)
+		// 행 데이터 정규화 (ID->명칭 치환 + common_codes 기반 코드명 변환)
 		List<Map<String, Object>> normalizedRows = new ArrayList<>(rows.size());
 		for (Map<String, Object> row : rows) {
 			Map<String, Object> clean = new LinkedHashMap<>();
 			for (String rawCol : rawColumns) {
 				String displayCol = rawToDisplay.get(rawCol);
-				Object val = row.get(rawCol);
-				Object resolved = resolveDisplayValue(rawCol, val, deptNames, empNames, productNames, customerNames);
+				Object resolved = resolveDisplayValue(rawCol, row.get(rawCol),
+						deptNames, empNames, productNames, customerNames);
 				clean.put(displayCol, resolved);
 			}
 			normalizedRows.add(clean);
 		}
 
-		// 라벨 컬럼(X축) vs 숫자 컬럼(Y축) 자동 판별
 		List<String> numericCols = new ArrayList<>();
 		List<String> labelCols = new ArrayList<>();
-
 		for (int i = 0; i < rawColumns.size(); i++) {
 			String rawCol = rawColumns.get(i);
 			String displayCol = displayColumns.get(i);
@@ -360,8 +266,8 @@ public class DatabaseAnalyticsTools {
 				}
 			}
 
-			String lowerRaw = rawCol.toLowerCase();
-			String lowerDisp = displayCol.toLowerCase();
+			String lowerRaw = rawCol.toLowerCase(Locale.ROOT);
+			String lowerDisp = displayCol.toLowerCase(Locale.ROOT);
 			boolean looksLikeIdOrPeriod = lowerRaw.equals("id") || lowerRaw.endsWith("_id")
 					|| lowerRaw.contains("year") || lowerRaw.contains("quarter") || lowerRaw.contains("month")
 					|| lowerDisp.endsWith("id") || lowerDisp.contains("연도") || lowerDisp.contains("분기")
@@ -375,7 +281,6 @@ public class DatabaseAnalyticsTools {
 			}
 		}
 
-		// 모든 컬럼이 숫자(예: 분기, 총매출)면 첫 번째 컬럼을 X축 라벨로 사용
 		if (labelCols.isEmpty() && displayColumns.size() >= 2) {
 			String first = displayColumns.get(0);
 			labelCols.add(first);
@@ -384,7 +289,7 @@ public class DatabaseAnalyticsTools {
 
 		String recommended = "table";
 		if (!numericCols.isEmpty() && !labelCols.isEmpty() && normalizedRows.size() >= 2 && normalizedRows.size() <= 30) {
-			String xCol = labelCols.get(0).toLowerCase();
+			String xCol = labelCols.get(0).toLowerCase(Locale.ROOT);
 			boolean timeSeries = xCol.contains("date") || xCol.contains("month") || xCol.contains("quarter")
 					|| xCol.contains("year") || xCol.contains("week")
 					|| xCol.contains("분기") || xCol.contains("월") || xCol.contains("연도") || xCol.contains("일");
@@ -395,11 +300,29 @@ public class DatabaseAnalyticsTools {
 				new QueryResultData(sql, displayColumns, labelCols, numericCols, recommended, normalizedRows));
 	}
 
+	private String resolveDynamicColumnLabel(String rawCol, boolean replacedDept, boolean replacedEmp,
+			boolean replacedProduct, boolean replacedCustomer) {
+		String lower = rawCol.toLowerCase(Locale.ROOT);
+		if (lower.equals("dept_id") && replacedDept) {
+			return this.metadataCatalog.resolveColumnLabel("dept_name");
+		}
+		if (lower.equals("emp_id") && replacedEmp) {
+			return this.metadataCatalog.resolveColumnLabel("emp_name");
+		}
+		if (lower.equals("product_id") && replacedProduct) {
+			return this.metadataCatalog.resolveColumnLabel("product_name");
+		}
+		if (lower.equals("customer_id") && replacedCustomer) {
+			return this.metadataCatalog.resolveColumnLabel("customer_name");
+		}
+		return this.metadataCatalog.resolveColumnLabel(rawCol);
+	}
+
 	private boolean hasAnyColumn(List<String> columns, String... candidates) {
 		for (String col : columns) {
-			String lower = col.toLowerCase();
+			String lower = col.toLowerCase(Locale.ROOT);
 			for (String candidate : candidates) {
-				if (lower.equals(candidate.toLowerCase())) {
+				if (lower.equals(candidate.toLowerCase(Locale.ROOT))) {
 					return true;
 				}
 			}
@@ -424,32 +347,13 @@ public class DatabaseAnalyticsTools {
 		return map;
 	}
 
-	private String toKoreanColumnLabel(String rawCol, boolean hasDeptName, boolean hasEmpName,
-			boolean hasProductName, boolean hasCustomerName) {
-		String lower = rawCol.toLowerCase();
-		// 이미 이름 컬럼이 별도로 있으면 ID 컬럼은 '부서ID' 등으로 구분
-		if (lower.equals("dept_id") && hasDeptName) {
-			return "부서ID";
-		}
-		if (lower.equals("emp_id") && hasEmpName) {
-			return "사원ID";
-		}
-		if (lower.equals("product_id") && hasProductName) {
-			return "상품ID";
-		}
-		if (lower.equals("customer_id") && hasCustomerName) {
-			return "고객ID";
-		}
-		return COLUMN_KOREAN_LABELS.getOrDefault(lower, rawCol);
-	}
-
 	private Object resolveDisplayValue(String rawCol, Object val,
 			Map<Long, String> deptNames, Map<Long, String> empNames,
 			Map<Long, String> productNames, Map<Long, String> customerNames) {
 		if (val == null) {
 			return null;
 		}
-		String lower = rawCol.toLowerCase();
+		String lower = rawCol.toLowerCase(Locale.ROOT);
 		if (val instanceof Number num) {
 			long id = num.longValue();
 			if (lower.equals("dept_id") && deptNames.containsKey(id)) {
@@ -467,12 +371,7 @@ public class DatabaseAnalyticsTools {
 			return val;
 		}
 		if (val instanceof String str) {
-			String trimmed = str.trim();
-			if ((lower.equals("status") || lower.contains("상태"))
-					&& STATUS_KOREAN_LABELS.containsKey(trimmed.toUpperCase())) {
-				return STATUS_KOREAN_LABELS.get(trimmed.toUpperCase());
-			}
-			return str;
+			return this.metadataCatalog.resolveCodeLabel(rawCol, str);
 		}
 		if (val instanceof Boolean) {
 			return val;
